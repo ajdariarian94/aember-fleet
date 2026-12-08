@@ -30,9 +30,16 @@ import subprocess
 import time
 from pathlib import Path
 
-from aember.steps.testing.system.scenarios import System, scenario, wait_all_running
+from aember.steps.packaging.system import is_ab_disk
+from aember.steps.testing.system.scenarios import (
+    TEST_KEY_SEED,
+    System,
+    derived_system_image,
+    scenario,
+    wait_all_running,
+)
 from aember.steps.testing.system.vm import Vm
-from aember.utils import aember_package
+from aember.utils import aember_package, ed25519
 
 ARCH = "x64-poky-linux"
 GROUP = "e2e"
@@ -172,6 +179,12 @@ class FleetServer:
     def devices(self) -> list[dict]:
         return self.admin("devices")["devices"]
 
+    def system_status(self) -> dict:
+        """What the (only) device last reported for its system."""
+        for device in self.devices():
+            return (device.get("status") or {}).get("system") or {}
+        return {}
+
     def container_status(self, container: str) -> dict:
         """What the (only) device last reported for @p container."""
         for device in self.devices():
@@ -181,10 +194,13 @@ class FleetServer:
         return {}
 
 
-def device_image(system: System, server: FleetServer, label: str) -> Path:
+def device_image(
+    system: System, server: FleetServer, label: str, extra: dict | None = None
+) -> Path:
     """A copy of the packed image with aember-auth and the agent installed
-    and set up for @p server (a join token for one device)."""
-    files = {
+    and set up for @p server (a join token for one device); @p extra: more
+    files (path in the image -> content)."""
+    files = {**(extra or {}),
         "/etc/aember/auth/auth.json": json.dumps(
             {
                 "server": server.url,
@@ -433,3 +449,70 @@ def fleet_power_loss(system: System) -> None:
             vm.wait_until(
                 lambda: vm.states().get(APP) == "running", 60, f"{APP} running"
             )
+
+
+# The name the system (aember's A/B update, an .aember-os image) is released
+# and assigned under.
+SYSTEM = "aember-os"
+
+
+@scenario(
+    "fleet-system-update",
+    "A system image (aember's A/B slots) is assigned: the agent downloads "
+    "it, aember-updated writes the other slot, the device reboots into it, "
+    "commits it, and the agent reports the new version",
+)
+def fleet_system_update(system: System) -> None:
+    if not is_ab_disk(system.rootfs):
+        raise AssertionError(
+            "aember's image has no A/B slots (etc/aember/update.json on the board)"
+        )
+    version = "9.9.9-fleet"
+    with FleetServer(system.input("server-image")) as server:
+        # Its own disk, booted twice (the reboot ends QEMU: -no-reboot).
+        public = aember_package.public_key_text(ed25519.public_key(TEST_KEY_SEED))
+        disk = device_image(
+            system, server, system.name, {"/etc/aember/keys/systemtest.pub": public}
+        )
+        # The new system is this device's slot a (with auth and the agent
+        # set up) as another version, like a board's next release.
+        update = derived_system_image(
+            system, system.name, version, source_disk=disk
+        )
+        server.upload(update, SYSTEM, version)
+        with system.boot(rootfs=disk, snapshot=False) as vm:
+            boot_up(system, vm)
+            wait_enrolled(server, vm)
+            server.assign(SYSTEM, version)
+            try:
+                vm.wait_for(
+                    r"reboot: Restarting system",
+                    UPDATE_TIMEOUT,
+                    what="the agent's reboot into the new system",
+                )
+            except AssertionError as e:
+                raise AssertionError(f"{e}\n{diagnostics(server, vm)}") from None
+            vm.wait_exit(60)
+        with system.boot(rootfs=disk, snapshot=False) as vm:
+            vm.wait_for(
+                rf"A/B: booting slot b \({version}\), trial",
+                60,
+                what="the trial boot of the new system",
+            )
+            boot_up(system, vm)
+
+            def current() -> dict | None:
+                s = server.system_status()
+                ok = s.get("state") == "current" and s.get("running") == version
+                return s if ok else None
+
+            try:
+                vm.wait_until(current, UPDATE_TIMEOUT, f"system {version} current")
+            except AssertionError as e:
+                raise AssertionError(f"{e}\n{diagnostics(server, vm)}") from None
+            status = json.loads(vm.sh("aember-updated status"))
+            if status.get("primary") != "b" or status.get("trial"):
+                raise vm.fail(f"slot b isn't committed: {status}")
+            # The device kept its identity and its containers.
+            if vm.run(f"test -s {AUTH_DEVICE}")[0] != 0:
+                raise vm.fail(f"no {AUTH_DEVICE} on the new system")

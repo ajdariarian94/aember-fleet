@@ -273,3 +273,32 @@ def test_device_list_shows_what_the_admin_needs(fleet, tmp_path):
     r = client.post("/api/v1/admin/assign", headers=admin,
                     json={"container": "echo", "version": "1", "device": "nope"})
     assert r.status_code == 404
+
+
+def test_the_system_is_assigned_like_a_container(fleet, tmp_path):
+    """aember-os releases are system images (aember's A/B updates): the
+    desired state carries them apart from the containers."""
+    client, admin, key, data = fleet
+    pub = (data / "release.pub").read_text().strip()
+    d = Device(client)
+    d.enroll(join_token(client, admin, group="lab"))
+    h = d.login()
+    assert client.get("/api/v1/device/desired", headers=h).json()["system"] is None
+    upload(client, admin, key, tmp_path, "echo", "1", b"one")
+    upload(client, admin, key, tmp_path, "aember-os", "0.15.0", b"system image")
+    for container, version in (("echo", "1"), ("aember-os", "0.15.0")):
+        assert client.post("/api/v1/admin/assign", headers=admin, json={
+            "container": container, "version": version, "group": "lab"}).status_code == 200
+    got = client.get("/api/v1/device/desired", headers=h).json()
+    assert [c["name"] for c in got["containers"]] == ["echo"]
+    system = got["system"]
+    assert (system["name"], system["version"]) == ("aember-os", "0.15.0")
+    assert security.verify(pub, system["manifest"].encode(), system["signature"])
+    r = client.get(f"/api/v1/device/artifacts/{system['artifact']}", headers=h)
+    assert r.status_code == 200 and r.content == b"system image"
+
+    status = {"containers": [],
+              "system": {"state": "current", "version": "0.15.0", "running": "0.15.0"}}
+    assert client.post("/api/v1/device/status", json=status, headers=h).status_code == 200
+    dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
+    assert dev["status"] == status

@@ -44,6 +44,9 @@ TOKEN_TTL = 900  # s: device access tokens
 ARCH_RE = re.compile(r"[a-z0-9_]+(-[a-z0-9_]+)*")
 # s: how often agents ask (AEMBER_FLEET_POLL_INTERVAL; tests use less)
 POLL_INTERVAL = int(os.environ.get("AEMBER_FLEET_POLL_INTERVAL", "60"))
+# Releases and assignments of this name are system images (.aember-os,
+# aember's doc/system-updates.md), not a container.
+SYSTEM = "aember-os"
 
 
 class DataDir:
@@ -96,6 +99,7 @@ class TokenRequest(BaseModel):
 
 class Status(BaseModel):
     containers: list[dict] = []
+    system: dict | None = None
 
 
 class JoinTokenRequest(BaseModel):
@@ -235,7 +239,15 @@ def create_app(data_path: Path) -> FastAPI:
                 store.set_device_arch(device["id"], arch)
                 device = store.device(device["id"])
         store.seen(device["id"])
-        return {"poll_interval": POLL_INTERVAL, "containers": desired_entries(device)}
+        # The system (aember's A/B update, an .aember-os image) is released
+        # and assigned like a container named SYSTEM; the agent gets it apart.
+        entries = desired_entries(device)
+        system = next((e for e in entries if e["name"] == SYSTEM), None)
+        return {
+            "poll_interval": POLL_INTERVAL,
+            "containers": [e for e in entries if e["name"] != SYSTEM],
+            "system": system,
+        }
 
     @app.get("/api/v1/device/artifacts/{artifact_id}")
     def artifact(artifact_id: str, device=Depends(device_auth)):
@@ -246,7 +258,7 @@ def create_app(data_path: Path) -> FastAPI:
 
     @app.post("/api/v1/device/status")
     def status(body: Status, device=Depends(device_auth)):
-        store.report(device["id"], finite(body.model_dump()))
+        store.report(device["id"], finite(body.model_dump(exclude_none=True)))
         return {"ok": True}
 
     # --- admin ---------------------------------------------------------------

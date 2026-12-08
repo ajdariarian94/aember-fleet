@@ -53,12 +53,16 @@ std::expected<Desired, std::string> ParseDesired(const nlohmann::json& j) {
   Desired d;
   try {
     d.poll_interval = Number(j, "poll_interval", 60, 5, 86400);
-    for (const auto& c : j.at("containers")) {
-      d.containers.push_back({c.at("name").get<std::string>(),
+    const auto entry = [](const nlohmann::json& c) {
+      return DesiredContainer{c.at("name").get<std::string>(),
                               c.at("version").get<std::string>(),
                               c.at("artifact").get<std::string>(),
                               c.at("manifest").get<std::string>(),
-                              c.at("signature").get<std::string>()});
+                              c.at("signature").get<std::string>()};
+    };
+    for (const auto& c : j.at("containers")) d.containers.push_back(entry(c));
+    if (const auto it = j.find("system"); it != j.end() && !it->is_null()) {
+      d.system = entry(*it);
     }
   } catch (const nlohmann::json::exception& e) {
     return std::unexpected(std::format("desired state: {}", e.what()));
@@ -67,11 +71,12 @@ std::expected<Desired, std::string> ParseDesired(const nlohmann::json& j) {
 }
 
 Updater::Updater(AgentConfig config, FleetApi& fleet, ContainerControl& control,
-                 Sleep sleep)
+                 Sleep sleep, SystemControl* system)
     : config_(std::move(config)),
       fleet_(fleet),
       control_(control),
-      sleep_(std::move(sleep)) {
+      sleep_(std::move(sleep)),
+      system_(system) {
   LoadState();
 }
 
@@ -201,7 +206,9 @@ nlohmann::json Updater::Status() const {
     if (!e.failed.empty()) c["failed_versions"] = e.failed;
     list.push_back(std::move(c));
   }
-  return {{"containers", std::move(list)}};
+  nlohmann::json out{{"containers", std::move(list)}};
+  if (!system_status_.is_null()) out["system"] = system_status_;
+  return out;
 }
 
 int Updater::RunOnce() {
@@ -216,9 +223,27 @@ int Updater::RunOnce() {
     return 15;  // aember-auth may still be enrolling: ask again soon
   }
   for (const auto& want : desired->containers) Update(want);
+  bool reboot = false;
+  if (desired->system) {
+    if (system_ == nullptr) {
+      system_status_ = {{"state", "error"},
+                        {"error",
+                         "this device has no aember-updated (no A/B slots)"}};
+    } else {
+      reboot = UpdateSystem(*desired->system);
+    }
+  } else {
+    system_status_ = nullptr;
+  }
   SaveState();
   if (auto r = fleet_.Report(Status()); !r) {
     std::cerr << "aember-fleet-agent: report: " << r.error() << '\n';
+  }
+  if (reboot) {
+    std::cerr << "aember-fleet-agent: rebooting into the new system\n";
+    if (auto r = system_->Reboot(); !r) {
+      std::cerr << "aember-fleet-agent: reboot: " << r.error() << '\n';
+    }
   }
   return desired->poll_interval;
 }
@@ -237,6 +262,10 @@ void Updater::Update(const DesiredContainer& want) {
   if (e.failed.contains(want.version)) {
     fail("failed",
          std::format("version {} was rolled back before", want.version));
+    return;
+  }
+  if (want.name == kSystemName) {
+    fail("error", "the system is updated through aember-updated");
     return;
   }
   if (want.name == "aember-fleet-agent") {
@@ -300,12 +329,124 @@ void Updater::RollBack(const std::string& name) {
   }
 }
 
-std::expected<void, std::string> Updater::Install(const DesiredContainer& want,
-                                                  const Manifest& m, Entry& e) {
-  const std::string package = InboxPackage(want.name);
-  const std::string part = package + ".part";
+bool Updater::UpdateSystem(const DesiredContainer& want) {
+  std::string running;  // the version the device runs, once known
+  const auto set = [&](std::string state, std::string error = {}) {
+    system_status_ = {{"state", std::move(state)}, {"version", want.version}};
+    if (!running.empty()) system_status_["running"] = running;
+    if (!error.empty()) system_status_["error"] = std::move(error);
+  };
+  auto status = system_->Status();
+  if (!status) {
+    set("error", "aember-updated: " + status.error());
+    return false;
+  }
+  const auto& st = *status;
+  const auto text = [](const nlohmann::json& j, const char* key) {
+    const auto it = j.find(key);
+    return it != j.end() && it->is_string() ? it->get<std::string>()
+                                            : std::string{};
+  };
+  if (st.contains("error")) {
+    set("error", "aember-updated: " + text(st, "error"));
+    return false;
+  }
+  running = st.contains("running") ? text(st["running"], "version") : "";
+  const std::string booted = text(st, "booted");
+  const auto trial = st.contains("trial") && st["trial"].is_object()
+                         ? text(st["trial"], "slot")
+                         : std::string{};
+  const auto slot = [&](const std::string& name) -> nlohmann::json {
+    if (st.contains("slots") && st["slots"].is_object() &&
+        st["slots"].contains(name) && st["slots"][name].is_object()) {
+      return st["slots"][name];
+    }
+    return nlohmann::json::object();
+  };
+  const std::string other = booted == "a" ? "b" : "a";
+
+  if (running == want.version) {
+    // aember-updated commits a healthy trial by itself.
+    set(!trial.empty() && trial == booted ? "trial" : "current");
+    return false;
+  }
+  if (text(slot(other), "version") == want.version &&
+      text(slot(other), "state") == "bad") {
+    set("failed",
+        std::format("version {} was rolled back before", want.version));
+    return false;
+  }
+  // Written already (the reboot didn't happen, e.g. a power loss): boot it.
+  if (!trial.empty() && trial != booted &&
+      text(slot(trial), "version") == want.version) {
+    set("rebooting");
+    return true;
+  }
+  const auto install = st.contains("install") ? st["install"] : nlohmann::json{};
+  if (install.is_object() && text(install, "state") == "running") {
+    set("installing");
+    return false;
+  }
+  if (!trial.empty()) {
+    set("error", "another system is on trial; waiting for it");
+    return false;
+  }
+
+  auto m = VerifyManifest(config_.release_key, want.manifest, want.signature);
+  if (!m) {
+    set("error", m.error());
+    return false;
+  }
+  if (m->container != kSystemName || m->version != want.version ||
+      m->arch != config_.arch) {
+    set("error",
+        std::format(
+            "manifest is for {} {} {}", m->container, m->version, m->arch));
+    return false;
+  }
+  std::cerr << "aember-fleet-agent: system " << running << " -> "
+            << want.version << '\n';
+  const std::string device_path =
+      config_.system_inbox + "/" + want.artifact + ".aember-os";
+  const std::string path = config_.host_root + device_path;
   std::error_code ec;
-  fs::create_directories(fs::path{package}.parent_path(), ec);
+  const auto cleanup = [&] { fs::remove(path, ec); };
+  if (auto r = DownloadVerified(want, *m, path); !r) {
+    set("error", r.error());
+    return false;
+  }
+  if (auto r = system_->Install(device_path); !r) {
+    cleanup();
+    set("error", "install: " + r.error());
+    return false;
+  }
+  // aember-updated checks the image's own signature and writes the slot.
+  for (int i = 0; i < std::max(1, config_.system_install_seconds); ++i) {
+    if (!sleep_(std::chrono::seconds{1})) {
+      set("interrupted", "the agent was stopped while the slot was written");
+      return false;  // the file stays; the next round sees the result
+    }
+    auto now = system_->Status();
+    if (!now || !now->contains("install")) continue;
+    const auto state = text((*now)["install"], "state");
+    if (state == "running") continue;
+    cleanup();
+    if (state != "done") {
+      set("error", "install: " + text((*now)["install"], "error"));
+      return false;
+    }
+    set("rebooting");
+    return true;
+  }
+  set("error", "writing the system image takes too long");
+  return false;
+}
+
+std::expected<void, std::string> Updater::DownloadVerified(
+    const DesiredContainer& want, const Manifest& m, const std::string& path) {
+  const std::string part = path + ".part";
+  std::error_code ec;
+  fs::create_directories(fs::path{path}.parent_path(), ec);
   {
     std::ofstream out{part, std::ios::binary | std::ios::trunc};
     if (!out) return std::unexpected("cannot write " + part);
@@ -326,17 +467,25 @@ std::expected<void, std::string> Updater::Install(const DesiredContainer& want,
              : std::string{"download doesn't match the manifest"});
     }
   }
-  // The package's bytes on disk, then its name: containerd never finds a
-  // half-written package in its inbox.
+  // The bytes on disk, then the name: nobody finds a half-written file.
   if (FILE* f = std::fopen(part.c_str(), "r+")) {
     ::fsync(::fileno(f));
     std::fclose(f);
   }
-  DurableRename(part, package, ec);
+  DurableRename(part, path, ec);
   if (ec) {
     fs::remove(part, ec);
-    return std::unexpected("cannot put the package into the inbox");
+    return std::unexpected("cannot put the download into place");
   }
+  return {};
+}
+
+std::expected<void, std::string> Updater::Install(const DesiredContainer& want,
+                                                  const Manifest& m, Entry& e) {
+  // containerd never finds a half-written package in its inbox.
+  const std::string package = InboxPackage(want.name);
+  if (auto r = DownloadVerified(want, m, package); !r) return r;
+  std::error_code ec;
   // From here on a power loss leaves a pending update for Recover().
   e.pending = want.version;
   SaveState();

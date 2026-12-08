@@ -7,6 +7,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 #include <aember-fleet/updater.h>
 
@@ -53,5 +54,27 @@ class ControlSocket final : public ContainerControl {
                                       const std::string& name);
   std::string socket_;
 };
+
+/// aember-updated's control socket (aember services/updated): system
+/// updates on A/B slots.
+class UpdatedSocket final : public SystemControl {
+ public:
+  explicit UpdatedSocket(
+      std::string socket = "/run/aember-updated/control.sock")
+      : socket_(std::move(socket)) {}
+  std::expected<nlohmann::json, std::string> Status() override;
+  std::expected<void, std::string> Install(const std::string& path) override;
+  std::expected<void, std::string> Reboot() override;
+
+ private:
+  std::string socket_;
+};
+
+/// One request on a SOCK_SEQPACKET control socket (containerd's,
+/// aember-updated's): the answer if it says "ok", else its error, prefixed
+/// with @p who.
+std::expected<nlohmann::json, std::string> AskControl(
+    const std::string& socket, const nlohmann::json& request,
+    std::string_view who);
 
 }  // namespace aember::fleet

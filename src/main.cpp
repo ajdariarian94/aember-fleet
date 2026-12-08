@@ -69,7 +69,8 @@ int main(int argc, char** argv) {
 
   AuthSocketFleet fleet{config.arch};
   ControlSocket control;
-  Updater updater{config, fleet, control, Sleep};
+  UpdatedSocket system;  // a device without A/B slots: only errors if used
+  Updater updater{config, fleet, control, Sleep, &system};
   std::cerr << "aember-fleet-agent: " << config.arch << ", health check "
             << config.health_seconds << " s\n";
   while (!g_stop) {

@@ -31,6 +31,14 @@ Container updates for aember fleets (README.md). Two parts:
   with `desired`; aember-auth only knows the CPU.
 - aember-containerd's control socket (aember `services/containerd/
   include/.../control.h`).
+- aember-updated's control socket (aember `services/updated/include/.../
+  updated.h`, doc/system-updates.md): system updates. A release named
+  `aember-os` is a system image (`.aember-os`); the server's desired state
+  carries it as `"system"`, apart from the containers. The agent downloads
+  it into `/var/lib/aember/system/` (the data partition), has
+  aember-updated write the other slot, reports, then reboots; aember-updated
+  commits or the initramfs rolls back, and the agent reports what runs
+  (`system`: `current`, `trial`, `rebooting`, `failed`, `error`).
 
 ## TLA+ model
 
@@ -49,6 +57,11 @@ by containerd against the board's /etc/aember/keys).
 
 ## Rules
 
+- Releases: push a `v*` tag; `.github/workflows/release.yml` (aember-build-helper's
+  reusable `release-container.yml`) builds the agent for every aember target,
+  signs each `.aember` with the `AEMBER_SIGNING_KEY` secret (the release key
+  aember's boards trust) and publishes `<name>-<arch>.aember`. The fleet
+  server image is not part of it.
 - The release private key never goes to the server: the server and the
   devices only verify. Uploads without a valid signature are refused.
 - The agent never updates itself, and only containers in the device's

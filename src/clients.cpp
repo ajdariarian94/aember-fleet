@@ -135,26 +135,32 @@ std::expected<void, std::string> AuthSocketFleet::Report(
   return Ok(Call("POST", "/api/v1/device/status", &status, {}));
 }
 
-std::expected<nlohmann::json, std::string> ControlSocket::Ask(
-    const nlohmann::json& request) {
-  Fd fd{ConnectUnix(socket_, SOCK_SEQPACKET)};
+std::expected<nlohmann::json, std::string> AskControl(
+    const std::string& socket, const nlohmann::json& request,
+    std::string_view who) {
+  Fd fd{ConnectUnix(socket, SOCK_SEQPACKET)};
   if (fd.fd < 0)
-    return std::unexpected(std::format("cannot reach {}", socket_));
+    return std::unexpected(std::format("cannot reach {}", socket));
   const auto out = request.dump();
   if (::send(fd.fd, out.data(), out.size(), MSG_NOSIGNAL) !=
       static_cast<ssize_t>(out.size())) {
-    return std::unexpected("containerd: send failed");
+    return std::unexpected(std::format("{}: send failed", who));
   }
   std::array<char, 64 * 1024> buf{};
   const ssize_t n = ::recv(fd.fd, buf.data(), buf.size(), 0);
-  if (n <= 0) return std::unexpected("containerd: no answer");
+  if (n <= 0) return std::unexpected(std::format("{}: no answer", who));
   auto j = nlohmann::json::parse(
       std::string_view{buf.data(), static_cast<size_t>(n)}, nullptr, false);
-  if (!j.is_object()) return std::unexpected("containerd: bad answer");
+  if (!j.is_object()) return std::unexpected(std::format("{}: bad answer", who));
   if (!IsTrue(j, "ok")) {
-    return std::unexpected("containerd: " + Text(j, "error", "failed"));
+    return std::unexpected(std::format("{}: {}", who, Text(j, "error", "failed")));
   }
   return j;
+}
+
+std::expected<nlohmann::json, std::string> ControlSocket::Ask(
+    const nlohmann::json& request) {
+  return AskControl(socket_, request, "containerd");
 }
 
 std::expected<std::string, std::string> ControlSocket::State(
@@ -192,6 +198,29 @@ std::expected<void, std::string> ControlSocket::Install(
 std::expected<void, std::string> ControlSocket::Rollback(
     const std::string& name) {
   return Do("rollback", name);
+}
+
+std::expected<nlohmann::json, std::string> UpdatedSocket::Status() {
+  auto j = AskControl(socket_, {{"op", "status"}}, "aember-updated");
+  if (!j) return std::unexpected(j.error());
+  if (!j->contains("status") || !(*j)["status"].is_object()) {
+    return std::unexpected("aember-updated: no status in the answer");
+  }
+  return (*j)["status"];
+}
+
+std::expected<void, std::string> UpdatedSocket::Install(
+    const std::string& path) {
+  auto j =
+      AskControl(socket_, {{"op", "install"}, {"path", path}}, "aember-updated");
+  if (!j) return std::unexpected(j.error());
+  return {};
+}
+
+std::expected<void, std::string> UpdatedSocket::Reboot() {
+  auto j = AskControl(socket_, {{"op", "reboot"}}, "aember-updated");
+  if (!j) return std::unexpected(j.error());
+  return {};
 }
 
 }  // namespace aember::fleet

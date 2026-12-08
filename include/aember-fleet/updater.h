@@ -30,6 +30,7 @@
 #include <expected>
 #include <functional>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -46,9 +47,15 @@ struct DesiredContainer {
   std::string signature;
 };
 
+/// The name a system image (aember's A/B update, .aember-os) is released
+/// and assigned under, like a container.
+inline constexpr std::string_view kSystemName = "aember-os";
+
 struct Desired {
   int poll_interval = 60;
   std::vector<DesiredContainer> containers;
+  /// The system version to run (absent: the server assigns none).
+  std::optional<DesiredContainer> system;
 };
 
 /// Parse GET /api/v1/device/desired.
@@ -83,6 +90,21 @@ class ContainerControl {
       const std::string& name) = 0;
 };
 
+/// aember-updated (its control socket on a device): the A/B system update
+/// (aember's doc/system-updates.md).
+class SystemControl {
+ public:
+  virtual ~SystemControl() = default;
+  /// aember-updated's status: running.version, booted, primary, trial,
+  /// slots, last_event, install.{state, error}.
+  virtual std::expected<nlohmann::json, std::string> Status() = 0;
+  /// Start writing the system image at @p path (a path on the device) to
+  /// the other slot; Status() shows when it's done.
+  virtual std::expected<void, std::string> Install(const std::string& path) = 0;
+  /// Reboot into the trial.
+  virtual std::expected<void, std::string> Reboot() = 0;
+};
+
 struct AgentConfig {
   PublicKey release_key{};
   std::string arch;
@@ -92,6 +114,11 @@ struct AgentConfig {
   std::string host_root = "/host";
   std::string state_file = "/var/lib/aember-fleet/state.json";
   int health_seconds = 20;
+  /// Where system images are downloaded to, on the device (the agent sees
+  /// it below host_root): the data partition, which has room.
+  std::string system_inbox = "/var/lib/aember/system";
+  /// How long writing a system image may take.
+  int system_install_seconds = 1800;
 };
 
 /// Updates of one version interrupted this often count as failed.
@@ -112,8 +139,9 @@ class Updater {
   /// health check cut short decides nothing.
   using Sleep = std::function<bool(std::chrono::seconds)>;
 
+  /// @p system: aember-updated, or nullptr (a device without A/B slots).
   Updater(AgentConfig config, FleetApi& fleet, ContainerControl& control,
-          Sleep sleep);
+          Sleep sleep, SystemControl* system = nullptr);
 
   /// One round: desired state, updates, status report. Returns the poll
   /// interval to wait before the next round.
@@ -145,6 +173,12 @@ class Updater {
   std::expected<void, std::string> Install(const DesiredContainer& want,
                                            const Manifest& m, Entry& e);
   void RollBack(const std::string& name);
+  /// The system update; true if the device must reboot now (after the
+  /// round's report).
+  bool UpdateSystem(const DesiredContainer& want);
+  std::expected<void, std::string> DownloadVerified(const DesiredContainer& want,
+                                                    const Manifest& m,
+                                                    const std::string& path);
   /// <host_root>/var/lib/aember/<name> (installed) and the inbox.
   [[nodiscard]] std::string InstalledDir(const std::string& name) const;
   [[nodiscard]] std::string InboxPackage(const std::string& name) const;
@@ -160,6 +194,9 @@ class Updater {
   std::set<std::string> containers_;  ///< what containers.json lists
   std::map<std::string, Entry> entries_;
   bool recovered_ = false;
+  SystemControl* system_ = nullptr;
+  /// The system's line in the status report: state, version, error.
+  nlohmann::json system_status_;
 };
 
 }  // namespace aember::fleet

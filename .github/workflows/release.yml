@@ -1,0 +1,17 @@
+# A signed release: every aember target packed as .aember, signed with the
+# AEMBER_SIGNING_KEY secret (aember-build-helper's release-container.yml).
+# A v* tag publishes <name>-<arch>.aember; a manual run keeps them as
+# artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  release:
+    uses: ajdariarian94/aember-build-helper/.github/workflows/release-container.yml@main
+    permissions:
+      contents: write
+    secrets: inherit

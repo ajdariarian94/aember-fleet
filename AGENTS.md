@@ -57,6 +57,11 @@ by containerd against the board's /etc/aember/keys).
 
 ## Rules
 
+- Releases: push a `v*` tag; `.github/workflows/release.yml` (aember-build-helper's
+  reusable `release-container.yml`) builds the agent for every aember target,
+  signs each `.aember` with the `AEMBER_SIGNING_KEY` secret (the release key
+  aember's boards trust) and publishes `<name>-<arch>.aember`. The fleet
+  server image is not part of it.
 - The release private key never goes to the server: the server and the
   devices only verify. Uploads without a valid signature are refused.
 - The agent never updates itself, and only containers in the device's

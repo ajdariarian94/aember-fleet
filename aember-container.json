@@ -20,5 +20,6 @@
     "lxc.mount.entry = /etc/aember/fleet etc/aember-fleet none bind,ro,create=dir 0 0",
     "lxc.mount.entry = /var/lib/aember-fleet var/lib/aember-fleet none bind,create=dir 0 0"
   ],
-  "host_dirs": ["/run/aember-auth", "/run/aember-containerd", "/run/aember-updated", "/var/lib/aember-fleet"]
+  "host_dirs": ["/run/aember-auth", "/run/aember-containerd", "/run/aember-updated", "/var/lib/aember-fleet"],
+  "notices": ["monocypher", "nlohmann-json"]
 }

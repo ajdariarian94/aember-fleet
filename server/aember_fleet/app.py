@@ -159,7 +159,7 @@ def finite(value):
 def create_app(data_path: Path) -> FastAPI:
     data = DataDir(data_path)
     store = data.store
-    app = FastAPI(title="aember-fleet", version="0.1.0")
+    app = FastAPI(title="aember-fleet", version="0.1.1")
     app.state.data = data
 
     def bearer(authorization: str | None) -> str:

@@ -3,6 +3,9 @@
     aember-fleet init --data DIR --name fleet.example [--ip 10.0.2.2]
                       [--release-key FILE]
     aember-fleet serve --data DIR [--port 8443]
+    aember-fleet login [--user admin]        (password asked; default admin/admin)
+    aember-fleet passwd                      (the logged-in user's password)
+    aember-fleet claim CODE [--group G]      (a device's claim code, XXXX-XXXX)
     aember-fleet join-token [--group G] [--uses N] [--ttl-hours H]
     aember-fleet devices
     aember-fleet group DEVICE GROUP
@@ -13,13 +16,15 @@
     aember-fleet unassign CONTAINER (--group G | --device ID)
 
 Admin commands talk to --server (default https://localhost:8443) with the
-admin token and CA from --data (or --token / --ca).
+session of `login` (~/.config/aember-fleet/session.json), else the admin
+token from --data (or --token), and the CA from --data (or --ca).
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import getpass
 import ipaddress
 import json
 import os
@@ -159,6 +164,31 @@ class Admin:
             raise SystemExit(f"cannot reach {self.server}: {e.reason}") from None
 
 
+def session_file() -> Path:
+    base = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "aember-fleet" / "session.json"
+
+
+def read_session(server: str) -> str | None:
+    """The token `login` saved for @p server, if any."""
+    try:
+        s = json.loads(session_file().read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(s, dict) and s.get("server") == server.rstrip("/"):
+        token = s.get("token")
+        return token if isinstance(token, str) else None
+    return None
+
+
+def login(server: str, ca: str | None, user: str, password: str) -> dict:
+    out = Admin(server, "", ca).call(
+        "POST", "/api/v1/admin/login", {"user": user, "password": password})
+    _write_private(session_file(), json.dumps(
+        {"server": server.rstrip("/"), "user": user, "token": out["token"]}).encode())
+    return out
+
+
 def upload(admin: Admin, image: Path, container: str, version: str, arch: str,
            release_key: Path) -> dict:
     seed = security.unb64(release_key.read_text().strip())
@@ -190,6 +220,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int, default=8443)
     p.add_argument("--host", default="0.0.0.0")
+    p = sub.add_parser("login")
+    p.add_argument("--user", default="admin")
+    p.add_argument("--password", help="default: asked (AEMBER_FLEET_PASSWORD)")
+    sub.add_parser("passwd")
+    p = sub.add_parser("claim")
+    p.add_argument("code", help="the code the device shows, e.g. K7QF-29XM")
+    p.add_argument("--group", default="default")
     p = sub.add_parser("join-token")
     p.add_argument("--group", default="default")
     p.add_argument("--uses", type=int, default=1)
@@ -221,10 +258,30 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "serve":
         serve(a.data, a.port, a.host)
         return 0
-    token = a.token or (a.data / "admin.token").read_text().strip()
     ca = a.ca or (str(a.data / "tls" / "ca.crt") if (a.data / "tls" / "ca.crt").exists() else None)
+    if a.cmd == "login":
+        password = a.password or os.environ.get("AEMBER_FLEET_PASSWORD") or getpass.getpass(
+            f"{a.user}@{a.server} password: ")
+        out = login(a.server, ca, a.user, password)
+        print(f"Logged in as {a.user} ({out['expires_in'] // 3600} h).")
+        if out.get("default_password"):
+            print("This is the default password: change it with `aember-fleet passwd`.")
+        return 0
+    token = a.token or read_session(a.server)
+    if token is None:
+        token_file = a.data / "admin.token"
+        if not token_file.is_file():
+            raise SystemExit("not logged in: aember-fleet login")
+        token = token_file.read_text().strip()
     admin = Admin(a.server, token, ca)
-    if a.cmd == "join-token":
+    if a.cmd == "passwd":
+        new = getpass.getpass("new password: ")
+        if new != getpass.getpass("again: "):
+            raise SystemExit("the passwords differ")
+        out = admin.call("PUT", "/api/v1/admin/password", {"password": new})
+    elif a.cmd == "claim":
+        out = admin.call("POST", "/api/v1/admin/claim", {"code": a.code, "group": a.group})
+    elif a.cmd == "join-token":
         out = admin.call("POST", "/api/v1/admin/join-tokens",
                          {"group": a.group, "uses": a.uses, "ttl_hours": a.ttl_hours})
     elif a.cmd == "devices":

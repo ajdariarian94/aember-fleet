@@ -1,5 +1,6 @@
-"""The fleet's state in SQLite: join tokens, devices, login challenges,
-signed artifacts and what each device or group should run."""
+"""The fleet's state in SQLite: join tokens, devices (claimed or waiting to
+be claimed), admin users, login challenges, signed artifacts and what each
+device or group should run."""
 
 from __future__ import annotations
 
@@ -27,6 +28,10 @@ CREATE TABLE IF NOT EXISTS devices (
     enrolled REAL NOT NULL,
     last_seen REAL,
     status TEXT
+);
+CREATE TABLE IF NOT EXISTS users (
+    name TEXT PRIMARY KEY,
+    password TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS challenges (
     nonce TEXT PRIMARY KEY,
@@ -63,6 +68,11 @@ class Store:
         self._lock = threading.Lock()
         with self._lock:
             self._db.executescript(SCHEMA)
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(devices)")}
+            if "claimed" not in cols:  # databases from before claiming
+                self._db.execute(
+                    "ALTER TABLE devices ADD COLUMN claimed INTEGER NOT NULL DEFAULT 1"
+                )
             self._db.commit()
 
     def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -102,16 +112,57 @@ class Store:
         return rows[0] if rows else None
 
     def add_device(
-        self, name: str, public_key: str, group: str, arch: str, info: dict
+        self, name: str, public_key: str, group: str, arch: str, info: dict,
+        claimed: bool = True,
     ) -> str:
+        """A device; an unclaimed one (no join token) has group "" until an
+        admin claims it."""
         device_id = uuid.uuid4().hex[:16]
         self._q(
-            "INSERT INTO devices (id, name, public_key, grp, arch, info, enrolled)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (device_id, name, public_key, group, arch, json.dumps(info, allow_nan=False),
-             time.time()),
+            "INSERT INTO devices (id, name, public_key, grp, arch, info, enrolled,"
+            " claimed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (device_id, name, public_key, group if claimed else "", arch,
+             json.dumps(info, allow_nan=False), time.time(), int(claimed)),
         )
         return device_id
+
+    def unclaimed(self) -> list[sqlite3.Row]:
+        return self._q("SELECT * FROM devices WHERE claimed = 0 ORDER BY enrolled")
+
+    def claim(self, device_id: str, group: str) -> bool:
+        with self._lock:
+            n = self._db.execute(
+                "UPDATE devices SET claimed = 1, grp = ? WHERE id = ? AND claimed = 0",
+                (group, device_id),
+            ).rowcount
+            self._db.commit()
+            return n > 0
+
+    def purge_unclaimed(self, older_than: float) -> int:
+        """Forget devices nobody claimed within @p older_than seconds."""
+        with self._lock:
+            n = self._db.execute(
+                "DELETE FROM devices WHERE claimed = 0 AND enrolled < ?",
+                (time.time() - older_than,),
+            ).rowcount
+            self._db.commit()
+            return n
+
+    # --- admin users ------------------------------------------------------
+
+    def user_password(self, name: str) -> str | None:
+        rows = self._q("SELECT password FROM users WHERE name = ?", (name,))
+        return rows[0]["password"] if rows else None
+
+    def set_user(self, name: str, password_hash: str) -> None:
+        self._q(
+            "INSERT INTO users VALUES (?, ?) ON CONFLICT(name) DO UPDATE"
+            " SET password = excluded.password",
+            (name, password_hash),
+        )
+
+    def has_users(self) -> bool:
+        return bool(self._q("SELECT 1 FROM users LIMIT 1"))
 
     def device(self, device_id: str) -> sqlite3.Row | None:
         rows = self._q("SELECT * FROM devices WHERE id = ?", (device_id,))

@@ -17,6 +17,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 
@@ -143,3 +144,41 @@ def check_token(secret: str, token: str, now: float | None = None) -> str | None
         return str(data["d"])
     except (ValueError, KeyError, TypeError, json.JSONDecodeError):
         return None
+
+
+# --- claim codes and admin passwords ------------------------------------------
+
+CLAIM_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"  # RFC 4648 base32
+
+
+def claim_code(public_key_b64: str) -> str:
+    """The code a device shows to be claimed: base32 of
+    SHA-256("aember-claim-v1\n" + its raw public key), 8 characters (40 bits)
+    as XXXX-XXXX. aember-auth computes the same (fleet-client.cpp)."""
+    digest = hashlib.sha256(b"aember-claim-v1\n" + unb64(public_key_b64)).digest()
+    bits = int.from_bytes(digest[:5], "big")
+    chars = "".join(CLAIM_ALPHABET[(bits >> (35 - 5 * i)) & 31] for i in range(8))
+    return f"{chars[:4]}-{chars[4:]}"
+
+
+def normalize_claim_code(code: str) -> str:
+    """Upper case, no separators or spaces: what a person may type."""
+    plain = "".join(c for c in code.upper() if c.isalnum())
+    return f"{plain[:4]}-{plain[4:]}" if len(plain) == 8 else plain
+
+
+def hash_password(password: str, salt: bytes | None = None) -> str:
+    """scrypt, as `scrypt$<salt b64>$<hash b64>`."""
+    salt = salt or os.urandom(16)
+    h = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
+    return f"scrypt${b64(salt)}${b64(h)}"
+
+
+def check_password(stored: str, password: str) -> bool:
+    try:
+        kind, salt, _ = stored.split("$")
+    except ValueError:
+        return False
+    return kind == "scrypt" and hmac.compare_digest(
+        hash_password(password, unb64(salt)), stored
+    )

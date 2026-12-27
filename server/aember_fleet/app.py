@@ -31,6 +31,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -41,6 +42,10 @@ from . import security
 from .store import Store
 
 TOKEN_TTL = 900  # s: device access tokens
+ADMIN_TTL = 12 * 3600  # s: admin sessions (`aember-fleet login`)
+UNCLAIMED_TTL = 7 * 24 * 3600  # s: an unclaimed device is forgotten after
+CLAIM_FAILURES = 10  # wrong claim codes per minute before 429
+DEFAULT_USER = ("admin", "admin")  # created on first start; change it
 ARCH_RE = re.compile(r"[a-z0-9_]+(-[a-z0-9_]+)*")
 # s: how often agents ask (AEMBER_FLEET_POLL_INTERVAL; tests use less)
 POLL_INTERVAL = int(os.environ.get("AEMBER_FLEET_POLL_INTERVAL", "60"))
@@ -60,6 +65,9 @@ class DataDir:
         self.store = Store(self.path / "fleet.db")
         self.token_secret = self._read_or_create("token.secret")
         self.admin_token = self._read_or_create("admin.token")
+        if not self.store.has_users():
+            name, password = DEFAULT_USER
+            self.store.set_user(name, security.hash_password(password))
         release_pub = self.path / "release.pub"
         if not release_pub.is_file():
             raise FileNotFoundError(
@@ -81,7 +89,7 @@ class DataDir:
 
 
 class Enroll(BaseModel):
-    join_token: str
+    join_token: str = ""  # none: the device waits to be claimed
     public_key: str
     name: str = Field(min_length=1, max_length=64)
     info: dict = {}
@@ -106,6 +114,20 @@ class JoinTokenRequest(BaseModel):
     group: str = "default"
     uses: int = Field(1, ge=1)
     ttl_hours: float = Field(24, gt=0)
+
+
+class Login(BaseModel):
+    user: str = Field(min_length=1)
+    password: str
+
+
+class Password(BaseModel):
+    password: str = Field(min_length=8)
+
+
+class Claim(BaseModel):
+    code: str = Field(min_length=8, max_length=16)
+    group: str = Field("default", min_length=1)
 
 
 class GroupRequest(BaseModel):
@@ -152,9 +174,21 @@ def create_app(data_path: Path) -> FastAPI:
             raise HTTPException(401, "invalid or expired token")
         return device
 
-    def admin_auth(authorization: str | None = Header(None)) -> None:
-        if not hmac.compare_digest(bearer(authorization), data.admin_token):
-            raise HTTPException(401, "not the admin token")
+    def admin_user(authorization: str | None = Header(None)) -> str:
+        """The admin token (data/admin.token: scripts) or a session of a
+        user (`aember-fleet login`)."""
+        token = bearer(authorization)
+        if hmac.compare_digest(token, data.admin_token):
+            return "admin-token"
+        subject = security.check_token(data.token_secret, token) or ""
+        if subject.startswith("user:") and store.user_password(subject[5:]):
+            return subject[5:]
+        raise HTTPException(401, "log in (aember-fleet login) or use the admin token")
+
+    def admin_auth(user: str = Depends(admin_user)) -> None:
+        pass
+
+    claim_failures: list[float] = []
 
     def target(body) -> tuple[str, str]:
         if (body.group is None) == (body.device is None):
@@ -179,10 +213,16 @@ def create_app(data_path: Path) -> FastAPI:
         existing = store.device_by_key(body.public_key)
         if existing is not None:  # the same device again (lost its state file)
             return {"device_id": existing["id"]}
+        arch = str(info.get("arch", "unknown"))
+        if not body.join_token:  # waits until an admin claims its code
+            store.purge_unclaimed(UNCLAIMED_TTL)
+            device_id = store.add_device(
+                body.name, body.public_key, "", arch, info, claimed=False
+            )
+            return {"device_id": device_id, "claimed": False}
         group = store.use_join_token(body.join_token)
         if group is None:
             raise HTTPException(403, "invalid, used up or expired join token")
-        arch = str(info.get("arch", "unknown"))
         device_id = store.add_device(body.name, body.public_key, group, arch, info)
         return {"device_id": device_id}
 
@@ -203,6 +243,8 @@ def create_app(data_path: Path) -> FastAPI:
         if not security.verify(device["public_key"], message, body.signature):
             raise HTTPException(401, "bad signature")
         store.seen(body.device_id)
+        if not device["claimed"]:
+            raise HTTPException(403, "unclaimed")
         return {
             "token": security.make_token(data.token_secret, body.device_id, TOKEN_TTL),
             "expires_in": TOKEN_TTL,
@@ -269,10 +311,46 @@ def create_app(data_path: Path) -> FastAPI:
         store.add_join_token(token, body.group, body.uses, body.ttl_hours * 3600)
         return {"token": token, "group": body.group, "uses": body.uses}
 
+    @app.post("/api/v1/admin/login")
+    def login(body: Login):
+        stored = store.user_password(body.user)
+        if stored is None or not security.check_password(stored, body.password):
+            raise HTTPException(401, "wrong user or password")
+        return {
+            "token": security.make_token(data.token_secret, f"user:{body.user}", ADMIN_TTL),
+            "expires_in": ADMIN_TTL,
+            "default_password": body.password == DEFAULT_USER[1],
+        }
+
+    @app.put("/api/v1/admin/password")
+    def set_password(body: Password, user: str = Depends(admin_user)):
+        if user == "admin-token":
+            raise HTTPException(422, "log in as a user to change its password")
+        store.set_user(user, security.hash_password(body.password))
+        return {"ok": True}
+
+    @app.post("/api/v1/admin/claim", dependencies=[Depends(admin_auth)])
+    def claim(body: Claim):
+        now = time.time()
+        claim_failures[:] = [t for t in claim_failures if t > now - 60]
+        if len(claim_failures) >= CLAIM_FAILURES:
+            raise HTTPException(429, "too many wrong claim codes; wait a minute")
+        code = security.normalize_claim_code(body.code)
+        store.purge_unclaimed(UNCLAIMED_TTL)
+        for d in store.unclaimed():
+            if hmac.compare_digest(security.claim_code(d["public_key"]), code):
+                store.claim(d["id"], body.group)
+                return device_view(store.device(d["id"]))
+        claim_failures.append(now)
+        raise HTTPException(404, f"no unclaimed device with code {code}")
+
     def device_view(row) -> dict:
+        claimed = bool(row["claimed"])
         return {
             "id": row["id"],
             "name": row["name"],
+            "claimed": claimed,
+            **({} if claimed else {"claim_code": security.claim_code(row["public_key"])}),
             "group": row["grp"],
             "arch": row["arch"],
             "enrolled": row["enrolled"],

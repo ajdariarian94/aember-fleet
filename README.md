@@ -33,7 +33,23 @@ docker run --rm -u $(id -u) -v $PWD/fleet:/w aember-fleet \
 docker run -d -p 8443:8443 -u $(id -u) -v $PWD/fleet/data:/data aember-fleet
 ```
 
-Keep `release.key` off the server. Then, with `--data` and `--server`:
+Keep `release.key` off the server. Log in (the first start creates the
+user `admin` with the password `admin`: change it), then claim devices by
+the code they show:
+
+```bash
+aember-fleet login                     # asks the password; session in ~/.config/aember-fleet
+aember-fleet passwd                    # do this first
+aember-fleet devices                   # unclaimed ones list their claim_code
+aember-fleet claim K7QF-29XM --group home
+```
+
+A device without a join token in its `auth.json` (every device flashed
+from the same image, the server built in) enrolls *unclaimed*: it can't
+fetch anything until it is claimed, and is forgotten after 7 days. Wrong
+claim codes are limited to 10 a minute (a code has 40 bits). Join tokens
+still enroll a device straight into a group (factory batches), and
+`--data`'s admin token still works for scripts:
 
 ```bash
 aember-fleet join-token --group lab --uses 10

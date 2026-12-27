@@ -112,7 +112,12 @@ class Store:
         return rows[0] if rows else None
 
     def add_device(
-        self, name: str, public_key: str, group: str, arch: str, info: dict,
+        self,
+        name: str,
+        public_key: str,
+        group: str,
+        arch: str,
+        info: dict,
         claimed: bool = True,
     ) -> str:
         """A device; an unclaimed one (no join token) has group "" until an
@@ -121,8 +126,16 @@ class Store:
         self._q(
             "INSERT INTO devices (id, name, public_key, grp, arch, info, enrolled,"
             " claimed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (device_id, name, public_key, group if claimed else "", arch,
-             json.dumps(info, allow_nan=False), time.time(), int(claimed)),
+            (
+                device_id,
+                name,
+                public_key,
+                group if claimed else "",
+                arch,
+                json.dumps(info, allow_nan=False),
+                time.time(),
+                int(claimed),
+            ),
         )
         return device_id
 
@@ -189,7 +202,9 @@ class Store:
         )
 
     def seen(self, device_id: str) -> None:
-        self._q("UPDATE devices SET last_seen = ? WHERE id = ?", (time.time(), device_id))
+        self._q(
+            "UPDATE devices SET last_seen = ? WHERE id = ?", (time.time(), device_id)
+        )
 
     # --- challenges -------------------------------------------------------
 

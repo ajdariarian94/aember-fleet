@@ -15,6 +15,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools]
 packages = ["aember_fleet"]
 
+[tool.setuptools.package-data]
+aember_fleet = ["web/*"]
+
 # Mutation testing (mutmut, in Dockerfile.mutation): `docker build -f
 # Dockerfile.mutation -t aember-fleet-mutation . && docker run --rm aember-fleet-mutation`
 [tool.mutmut]

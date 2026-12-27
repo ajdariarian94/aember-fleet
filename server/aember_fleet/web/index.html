@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>aember fleet</title>
+  <link rel="stylesheet" href="/web/app.css">
+  <script src="/web/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1><span class="mark">◆</span> aember fleet</h1>
+    <div id="who" hidden>
+      <span id="user"></span>
+      <button id="show-password" class="link">Change password</button>
+      <button id="logout" class="link">Log out</button>
+    </div>
+  </header>
+
+  <main>
+    <p id="message" role="status" hidden></p>
+
+    <section id="login-view" hidden>
+      <form id="login" class="card narrow">
+        <h2>Log in</h2>
+        <label>User <input name="user" autocomplete="username" value="admin" required></label>
+        <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit" class="primary">Log in</button>
+        <p class="hint">A new server has the user <code>admin</code> with the password <code>admin</code>: change it after logging in.</p>
+      </form>
+    </section>
+
+    <section id="app-view" hidden>
+      <form id="password" class="card narrow" hidden>
+        <h2>Change password</h2>
+        <label>New password <input name="password" type="password" minlength="8" autocomplete="new-password" required></label>
+        <label>Again <input name="again" type="password" minlength="8" autocomplete="new-password" required></label>
+        <div class="row">
+          <button type="submit" class="primary">Change</button>
+          <button type="button" id="hide-password">Cancel</button>
+        </div>
+      </form>
+
+      <form id="claim" class="card">
+        <h2>Claim a device</h2>
+        <p class="hint">A new device shows its claim code (on aember-clock: Settings → Fleet).</p>
+        <div class="row">
+          <label>Code <input name="code" placeholder="K7QF-29XM" maxlength="16" autocomplete="off" required></label>
+          <label>Group <input name="group" value="default" required></label>
+          <button type="submit" class="primary">Claim</button>
+        </div>
+      </form>
+
+      <div class="card">
+        <div class="row spread">
+          <h2>Devices</h2>
+          <button id="refresh">Refresh</button>
+        </div>
+        <table>
+          <thead><tr><th>Name</th><th>State</th><th>Group</th><th>Arch</th><th>Last seen</th><th>Running</th><th>Wanted</th></tr></thead>
+          <tbody id="devices"></tbody>
+        </table>
+        <p id="no-devices" class="hint" hidden>No devices yet: flash one with this server in its auth.json and switch it on.</p>
+      </div>
+
+      <form id="assign" class="card">
+        <h2>Roll out a release</h2>
+        <p class="hint">Releases are uploaded with <code>aember-fleet upload … --release-key</code>: the signing key stays on your machine, never on this server.</p>
+        <div class="row">
+          <label>Release <select name="release" required></select></label>
+          <label>To <select name="kind"><option value="group">group</option><option value="device">device</option></select></label>
+          <label>Name <input name="target" value="default" required></label>
+          <button type="submit" class="primary">Assign</button>
+        </div>
+        <table>
+          <thead><tr><th>Target</th><th>Container</th><th>Version</th><th></th></tr></thead>
+          <tbody id="assignments"></tbody>
+        </table>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

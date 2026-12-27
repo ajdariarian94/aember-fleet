@@ -44,6 +44,13 @@ aember-fleet devices                   # unclaimed ones list their claim_code
 aember-fleet claim K7QF-29XM --group home
 ```
 
+Or in a browser: `https://<server>:8443/` is the same as a page (log in,
+change the password, claim by code, see each device's state and versions,
+assign uploaded releases to a group or device). Uploading stays on the
+command line, where the release key is. The page is static
+(`server/aember_fleet/web/`, no build step) on the same API; its session
+lasts while the tab is open.
+
 A device without a join token in its `auth.json` (every device flashed
 from the same image, the server built in) enrolls *unclaimed*: it can't
 fetch anything until it is claimed, and is forgotten after 7 days. Wrong

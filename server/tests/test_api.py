@@ -37,8 +37,12 @@ class Device:
     def enroll(self, join_token, name="dev"):
         r = self.client.post(
             "/api/v1/enroll",
-            json={"join_token": join_token, "public_key": self.pub, "name": name,
-                  "info": {"arch": ARCH}},
+            json={
+                "join_token": join_token,
+                "public_key": self.pub,
+                "name": name,
+                "info": {"arch": ARCH},
+            },
         )
         if r.status_code == 200:
             self.id = r.json()["device_id"]
@@ -46,11 +50,13 @@ class Device:
 
     def login(self):
         nonce = self.client.post(
-            "/api/v1/auth/challenge", json={"device_id": self.id}).json()["nonce"]
+            "/api/v1/auth/challenge", json={"device_id": self.id}
+        ).json()["nonce"]
         sig = security.b64(self.key.sign(security.challenge_message(self.id, nonce)))
         r = self.client.post(
             "/api/v1/auth/token",
-            json={"device_id": self.id, "nonce": nonce, "signature": sig})
+            json={"device_id": self.id, "nonce": nonce, "signature": sig},
+        )
         assert r.status_code == 200, r.text
         return {"Authorization": "Bearer " + r.json()["token"]}
 
@@ -61,21 +67,36 @@ def join_token(client, admin, **kw):
     return r.json()["token"]
 
 
-def upload(client, admin, key, tmp_path, container, version, data=b"image", arch=ARCH,
-           tamper=None):
+def upload(
+    client,
+    admin,
+    key,
+    tmp_path,
+    container,
+    version,
+    data=b"image",
+    arch=ARCH,
+    tamper=None,
+):
     img = tmp_path / f"{container}-{version}.squashfs"
     img.write_bytes(data)
     seed = security.unb64(key.read_text().strip())
     manifest = security.canonical_manifest(
-        container, version, arch, security.sha256_file(img), len(data))
+        container, version, arch, security.sha256_file(img), len(data)
+    )
     sig = security.sign_manifest(security.release_key_from_seed(seed), manifest)
     body = data if tamper != "body" else data + b"!"
     if tamper == "signature":
         sig = security.b64(b"\0" * 64)
     return client.put(
-        "/api/v1/admin/artifacts", content=body,
-        headers={**admin, "X-Aember-Manifest": security.b64(manifest.encode()),
-                 "X-Aember-Signature": sig})
+        "/api/v1/admin/artifacts",
+        content=body,
+        headers={
+            **admin,
+            "X-Aember-Manifest": security.b64(manifest.encode()),
+            "X-Aember-Signature": sig,
+        },
+    )
 
 
 def test_enrollment_and_login(fleet):
@@ -100,25 +121,41 @@ def test_login_needs_the_device_key_and_a_fresh_nonce(fleet):
     client, admin, _, _ = fleet
     d = Device(client)
     d.enroll(join_token(client, admin))
-    nonce = client.post("/api/v1/auth/challenge", json={"device_id": d.id}).json()["nonce"]
+    nonce = client.post("/api/v1/auth/challenge", json={"device_id": d.id}).json()[
+        "nonce"
+    ]
     other = Ed25519PrivateKey.generate()
     bad = security.b64(other.sign(security.challenge_message(d.id, nonce)))
-    r = client.post("/api/v1/auth/token",
-                    json={"device_id": d.id, "nonce": nonce, "signature": bad})
+    r = client.post(
+        "/api/v1/auth/token", json={"device_id": d.id, "nonce": nonce, "signature": bad}
+    )
     assert r.status_code == 401
     good = security.b64(d.key.sign(security.challenge_message(d.id, nonce)))
-    r = client.post("/api/v1/auth/token",  # the nonce went with the failed try
-                    json={"device_id": d.id, "nonce": nonce, "signature": good})
+    r = client.post(
+        "/api/v1/auth/token",  # the nonce went with the failed try
+        json={"device_id": d.id, "nonce": nonce, "signature": good},
+    )
     assert r.status_code == 401
-    assert client.post("/api/v1/auth/challenge", json={"device_id": "nope"}).status_code == 404
+    assert (
+        client.post("/api/v1/auth/challenge", json={"device_id": "nope"}).status_code
+        == 404
+    )
     for h in ({}, {"Authorization": "Bearer junk"}, {"Authorization": "Basic x"}):
         assert client.get("/api/v1/device/desired", headers=h).status_code == 401
 
 
 def test_uploads_need_a_valid_release_signature(fleet, tmp_path):
     client, admin, key, _ = fleet
-    assert upload(client, admin, key, tmp_path, "echo", "1", tamper="signature").status_code == 403
-    assert upload(client, admin, key, tmp_path, "echo", "1", tamper="body").status_code == 422
+    assert (
+        upload(
+            client, admin, key, tmp_path, "echo", "1", tamper="signature"
+        ).status_code
+        == 403
+    )
+    assert (
+        upload(client, admin, key, tmp_path, "echo", "1", tamper="body").status_code
+        == 422
+    )
     assert upload(client, admin, key, tmp_path, "echo", "1").status_code == 200
     assert upload(client, admin, key, tmp_path, "echo", "1").status_code == 409
     assert client.put("/api/v1/admin/artifacts", content=b"x").status_code in (401, 422)
@@ -126,7 +163,10 @@ def test_uploads_need_a_valid_release_signature(fleet, tmp_path):
     assert [(a["container"], a["version"]) for a in arts] == [("echo", "1")]
 
 
-def test_rollout_to_a_group_and_a_device(fleet, tmp_path, ):
+def test_rollout_to_a_group_and_a_device(
+    fleet,
+    tmp_path,
+):
     client, admin, key, data = fleet
     pub = (data / "release.pub").read_text().strip()
     a = Device(client)
@@ -136,16 +176,42 @@ def test_rollout_to_a_group_and_a_device(fleet, tmp_path, ):
     ha, hb = a.login(), b.login()
     upload(client, admin, key, tmp_path, "echo", "1", b"one")
     upload(client, admin, key, tmp_path, "echo", "2", b"two")
-    upload(client, admin, key, tmp_path, "echo", "3", b"three", arch="aarch64-poky-linux")
+    upload(
+        client, admin, key, tmp_path, "echo", "3", b"three", arch="aarch64-poky-linux"
+    )
 
-    assert client.post("/api/v1/admin/assign", headers=admin,
-                       json={"container": "echo", "version": "9", "group": "lab"}).status_code == 404
-    assert client.post("/api/v1/admin/assign", headers=admin,
-                       json={"container": "echo", "version": "1"}).status_code == 422
-    assert client.post("/api/v1/admin/assign", headers=admin,
-                       json={"container": "echo", "version": "1", "group": "lab"}).status_code == 200
-    assert client.post("/api/v1/admin/assign", headers=admin,
-                       json={"container": "echo", "version": "2", "device": b.id}).status_code == 200
+    assert (
+        client.post(
+            "/api/v1/admin/assign",
+            headers=admin,
+            json={"container": "echo", "version": "9", "group": "lab"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/v1/admin/assign",
+            headers=admin,
+            json={"container": "echo", "version": "1"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/admin/assign",
+            headers=admin,
+            json={"container": "echo", "version": "1", "group": "lab"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/admin/assign",
+            headers=admin,
+            json={"container": "echo", "version": "2", "device": b.id},
+        ).status_code
+        == 200
+    )
 
     da = client.get("/api/v1/device/desired", headers=ha).json()["containers"]
     db = client.get("/api/v1/device/desired", headers=hb).json()["containers"]
@@ -158,30 +224,59 @@ def test_rollout_to_a_group_and_a_device(fleet, tmp_path, ):
     # Only an assigned artifact can be downloaded, by its device.
     r = client.get(f"/api/v1/device/artifacts/{da[0]['artifact']}", headers=ha)
     assert r.status_code == 200 and r.content == b"one"
-    assert client.get(f"/api/v1/device/artifacts/{db[0]['artifact']}", headers=ha).status_code == 404
+    assert (
+        client.get(
+            f"/api/v1/device/artifacts/{db[0]['artifact']}", headers=ha
+        ).status_code
+        == 404
+    )
 
     # Version 3 exists only for aarch64: an x64 device gets nothing.
-    client.post("/api/v1/admin/assign", headers=admin,
-                json={"container": "echo", "version": "3", "group": "lab"})
+    client.post(
+        "/api/v1/admin/assign",
+        headers=admin,
+        json={"container": "echo", "version": "3", "group": "lab"},
+    )
     assert client.get("/api/v1/device/desired", headers=ha).json()["containers"] == []
 
-    assert client.post("/api/v1/admin/unassign", headers=admin,
-                       json={"container": "echo", "device": b.id}).status_code == 200
-    assert client.post("/api/v1/admin/unassign", headers=admin,
-                       json={"container": "echo", "device": b.id}).status_code == 404
+    assert (
+        client.post(
+            "/api/v1/admin/unassign",
+            headers=admin,
+            json={"container": "echo", "device": b.id},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/admin/unassign",
+            headers=admin,
+            json={"container": "echo", "device": b.id},
+        ).status_code
+        == 404
+    )
 
 
 def test_the_agent_sets_the_target(fleet, tmp_path):
     client, admin, key, _ = fleet
     d = Device(client)
-    r = client.post("/api/v1/enroll", json={
-        "join_token": join_token(client, admin), "public_key": d.pub, "name": "cpu",
-        "info": {"arch": "x86_64"}})  # what aember-auth knows
+    r = client.post(
+        "/api/v1/enroll",
+        json={
+            "join_token": join_token(client, admin),
+            "public_key": d.pub,
+            "name": "cpu",
+            "info": {"arch": "x86_64"},
+        },
+    )  # what aember-auth knows
     d.id = r.json()["device_id"]
     h = d.login()
     upload(client, admin, key, tmp_path, "echo", "1", b"one")
-    client.post("/api/v1/admin/assign", headers=admin,
-                json={"container": "echo", "version": "1", "group": "default"})
+    client.post(
+        "/api/v1/admin/assign",
+        headers=admin,
+        json={"container": "echo", "version": "1", "group": "default"},
+    )
     assert client.get("/api/v1/device/desired", headers=h).json()["containers"] == []
     got = client.get(f"/api/v1/device/desired?arch={ARCH}", headers=h).json()
     assert [c["version"] for c in got["containers"]] == ["1"]
@@ -196,17 +291,23 @@ def test_status_reports(fleet):
     d.enroll(join_token(client, admin))
     h = d.login()
     status = {"containers": [{"name": "echo", "version": "1", "state": "running"}]}
-    assert client.post("/api/v1/device/status", json=status, headers=h).status_code == 200
+    assert (
+        client.post("/api/v1/device/status", json=status, headers=h).status_code == 200
+    )
     dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
     assert dev["status"] == status and dev["last_seen"] is not None
 
 
 def test_admin_needs_the_admin_token(fleet):
     client, _, _, _ = fleet
-    for method, path in (("GET", "/api/v1/admin/devices"),
-                         ("POST", "/api/v1/admin/join-tokens"),
-                         ("GET", "/api/v1/admin/artifacts")):
-        r = client.request(method, path, json={}, headers={"Authorization": "Bearer nope"})
+    for method, path in (
+        ("GET", "/api/v1/admin/devices"),
+        ("POST", "/api/v1/admin/join-tokens"),
+        ("GET", "/api/v1/admin/artifacts"),
+    ):
+        r = client.request(
+            method, path, json={}, headers={"Authorization": "Bearer nope"}
+        )
         assert r.status_code == 401
 
 
@@ -217,25 +318,36 @@ def test_nan_from_a_device_is_refused(fleet, tmp_path):
     NaN). Found by test_properties.py. Now such a body is refused (422)."""
     client, admin, _, _ = fleet
     device = Device(client)
-    body = {"join_token": join_token(client, admin), "public_key": device.pub,
-            "name": "dev", "info": {"x": float("nan")}}
+    body = {
+        "join_token": join_token(client, admin),
+        "public_key": device.pub,
+        "name": "dev",
+        "info": {"x": float("nan")},
+    }
     send = {"Content-Type": "application/json"}
     r = client.post("/api/v1/enroll", content=json.dumps(body), headers=send)
     assert r.status_code == 422
     body["info"] = {}
     r = client.post("/api/v1/enroll", content=json.dumps(body), headers=send)
     device.id = r.json()["device_id"]
-    r = client.post("/api/v1/device/status",
-                    content=json.dumps({"containers": [{"cpu": float("inf")}]}),
-                    headers={**send, **device.login()})
+    r = client.post(
+        "/api/v1/device/status",
+        content=json.dumps({"containers": [{"cpu": float("inf")}]}),
+        headers={**send, **device.login()},
+    )
     assert r.status_code == 422
     assert client.get("/api/v1/admin/devices", headers=admin).status_code == 200
 
 
 def test_secrets_are_private_files(fleet, tmp_path):
     _, _, key, data = fleet
-    for p in (data / "token.secret", data / "admin.token", key,
-              data / "tls" / "ca.key", data / "tls" / "server.key"):
+    for p in (
+        data / "token.secret",
+        data / "admin.token",
+        key,
+        data / "tls" / "ca.key",
+        data / "tls" / "server.key",
+    ):
         assert p.stat().st_mode & 0o777 == 0o600, p
     assert (data / "artifacts").is_dir()
     assert (data / "fleet.db").is_file()
@@ -252,8 +364,11 @@ def test_a_container_without_a_build_doesnt_hide_the_others(fleet, tmp_path):
     upload(client, admin, key, tmp_path, "aaa", "1", b"a", arch="aarch64-poky-linux")
     upload(client, admin, key, tmp_path, "zzz", "1", b"z")
     for name in ("aaa", "zzz"):
-        client.post("/api/v1/admin/assign", headers=admin,
-                    json={"container": name, "version": "1", "group": "lab"})
+        client.post(
+            "/api/v1/admin/assign",
+            headers=admin,
+            json={"container": name, "version": "1", "group": "lab"},
+        )
     got = client.get("/api/v1/device/desired", headers=h).json()["containers"]
     assert [c["name"] for c in got] == ["zzz"]
 
@@ -263,15 +378,21 @@ def test_device_list_shows_what_the_admin_needs(fleet, tmp_path):
     d = Device(client)
     d.enroll(join_token(client, admin, group="lab"), name="kitchen")
     upload(client, admin, key, tmp_path, "echo", "1", b"one")
-    client.post("/api/v1/admin/assign", headers=admin,
-                json={"container": "echo", "version": "1", "group": "lab"})
+    client.post(
+        "/api/v1/admin/assign",
+        headers=admin,
+        json={"container": "echo", "version": "1", "group": "lab"},
+    )
     dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
     assert dev["name"] == "kitchen"
     assert dev["enrolled"] > 0
     assert dev["desired"] == {"echo": "1"}
     assert dev["status"] is None and dev["last_seen"] is None
-    r = client.post("/api/v1/admin/assign", headers=admin,
-                    json={"container": "echo", "version": "1", "device": "nope"})
+    r = client.post(
+        "/api/v1/admin/assign",
+        headers=admin,
+        json={"container": "echo", "version": "1", "device": "nope"},
+    )
     assert r.status_code == 404
 
 
@@ -287,8 +408,14 @@ def test_the_system_is_assigned_like_a_container(fleet, tmp_path):
     upload(client, admin, key, tmp_path, "echo", "1", b"one")
     upload(client, admin, key, tmp_path, "aember-os", "0.15.0", b"system image")
     for container, version in (("echo", "1"), ("aember-os", "0.15.0")):
-        assert client.post("/api/v1/admin/assign", headers=admin, json={
-            "container": container, "version": version, "group": "lab"}).status_code == 200
+        assert (
+            client.post(
+                "/api/v1/admin/assign",
+                headers=admin,
+                json={"container": container, "version": version, "group": "lab"},
+            ).status_code
+            == 200
+        )
     got = client.get("/api/v1/device/desired", headers=h).json()
     assert [c["name"] for c in got["containers"]] == ["echo"]
     system = got["system"]
@@ -297,8 +424,12 @@ def test_the_system_is_assigned_like_a_container(fleet, tmp_path):
     r = client.get(f"/api/v1/device/artifacts/{system['artifact']}", headers=h)
     assert r.status_code == 200 and r.content == b"system image"
 
-    status = {"containers": [],
-              "system": {"state": "current", "version": "0.15.0", "running": "0.15.0"}}
-    assert client.post("/api/v1/device/status", json=status, headers=h).status_code == 200
+    status = {
+        "containers": [],
+        "system": {"state": "current", "version": "0.15.0", "running": "0.15.0"},
+    }
+    assert (
+        client.post("/api/v1/device/status", json=status, headers=h).status_code == 200
+    )
     dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
     assert dev["status"] == status

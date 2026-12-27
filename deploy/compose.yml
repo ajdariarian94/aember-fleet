@@ -1,0 +1,47 @@
+# One customer's fleet server: aember-fleet (devices connect to it directly
+# on DEVICE_PORT, pinned to the server's own CA) and Caddy in front of it for
+# people (https://FLEET_DOMAIN/, a Let's Encrypt certificate).
+# new-customer.sh writes the .env and data/ next to a copy of this file.
+name: fleet-${CUSTOMER:?set by new-customer.sh}
+
+services:
+  fleet:
+    build: ${FLEET_SOURCE:-../server}
+    image: aember-fleet
+    restart: unless-stopped
+    command: ["--data", "/data", "serve", "--port", "8443",
+              "--trusted-proxy", "172.30.0.2"]
+    volumes:
+      - ./data:/data
+    ports:
+      - "${DEVICE_PORT:-8443}:8443"
+    networks:
+      fleet:
+        ipv4_address: 172.30.0.3
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      FLEET_DOMAIN: ${FLEET_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./data/tls/ca.crt:/fleet-ca.crt:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    networks:
+      fleet:
+        ipv4_address: 172.30.0.2
+
+networks:
+  fleet:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  caddy-data:
+  caddy-config:

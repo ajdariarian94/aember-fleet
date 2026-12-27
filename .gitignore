@@ -6,3 +6,4 @@ __pycache__/
 /fleet-data/
 release.key
 .hypothesis/
+customers/

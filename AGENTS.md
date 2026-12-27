@@ -20,6 +20,19 @@ Container updates for aember fleets (README.md). Two parts:
   the real ones (aember-auth's socket, aember-containerd's control socket);
   the tests use fakes. `fuzz/`: libFuzzer targets for the agent.
 
+## People (server)
+
+Users are `admin` or `viewer` (store `users`: role, must_change,
+generation). A session token names `user:<name>:<generation>`; a new
+password bumps the generation and so ends the old sessions. `must_change`
+(the default admin/admin, a new user, an admin's reset) allows only
+`PUT /api/v1/admin/password` until done. Failed logins: 5 per name, 20 per
+address in 15 min (counted before the password check). The address behind
+Caddy comes from X-Forwarded-For, trusted only from `serve
+--trusted-proxy` (deploy/compose.yml: 172.30.0.2). `deploy/` is one
+customer's server (compose + Caddy, `new-customer.sh`); tests:
+`server/tests/test_users.py`.
+
 ## Interfaces (change both sides together)
 
 - Release manifest: `security.canonical_manifest` (sorted keys, no

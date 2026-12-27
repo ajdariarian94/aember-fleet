@@ -31,7 +31,10 @@ CREATE TABLE IF NOT EXISTS devices (
 );
 CREATE TABLE IF NOT EXISTS users (
     name TEXT PRIMARY KEY,
-    password TEXT NOT NULL
+    password TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'admin',      -- admin | viewer
+    must_change INTEGER NOT NULL DEFAULT 0,  -- a default or reset password
+    generation INTEGER NOT NULL DEFAULT 0    -- bumped with the password
 );
 CREATE TABLE IF NOT EXISTS challenges (
     nonce TEXT PRIMARY KEY,
@@ -73,6 +76,14 @@ class Store:
                 self._db.execute(
                     "ALTER TABLE devices ADD COLUMN claimed INTEGER NOT NULL DEFAULT 1"
                 )
+            ucols = {r[1] for r in self._db.execute("PRAGMA table_info(users)")}
+            for col, decl in (  # databases from before roles
+                ("role", "TEXT NOT NULL DEFAULT 'admin'"),
+                ("must_change", "INTEGER NOT NULL DEFAULT 0"),
+                ("generation", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col not in ucols:
+                    self._db.execute(f"ALTER TABLE users ADD COLUMN {col} {decl}")
             self._db.commit()
 
     def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
@@ -163,16 +174,51 @@ class Store:
 
     # --- admin users ------------------------------------------------------
 
+    def user(self, name: str) -> sqlite3.Row | None:
+        rows = self._q("SELECT * FROM users WHERE name = ?", (name,))
+        return rows[0] if rows else None
+
     def user_password(self, name: str) -> str | None:
-        rows = self._q("SELECT password FROM users WHERE name = ?", (name,))
-        return rows[0]["password"] if rows else None
+        u = self.user(name)
+        return u["password"] if u else None
+
+    def users(self) -> list[sqlite3.Row]:
+        return self._q("SELECT * FROM users ORDER BY name")
+
+    def add_user(
+        self, name: str, password_hash: str, role: str, must_change: bool
+    ) -> bool:
+        """False if @p name exists."""
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO users (name, password, role, must_change)"
+                " VALUES (?, ?, ?, ?)",
+                (name, password_hash, role, int(must_change)),
+            )
+            self._db.commit()
+            return cur.rowcount == 1
+
+    def set_password(self, name: str, password_hash: str, must_change: bool) -> None:
+        """A new password ends the user's sessions (generation + 1)."""
+        self._q(
+            "UPDATE users SET password = ?, must_change = ?,"
+            " generation = generation + 1 WHERE name = ?",
+            (password_hash, int(must_change), name),
+        )
 
     def set_user(self, name: str, password_hash: str) -> None:
-        self._q(
-            "INSERT INTO users VALUES (?, ?) ON CONFLICT(name) DO UPDATE"
-            " SET password = excluded.password",
-            (name, password_hash),
-        )
+        """Creates an admin or sets the password (kept for old callers)."""
+        if not self.add_user(name, password_hash, "admin", False):
+            self.set_password(name, password_hash, False)
+
+    def remove_user(self, name: str) -> bool:
+        with self._lock:
+            cur = self._db.execute("DELETE FROM users WHERE name = ?", (name,))
+            self._db.commit()
+            return cur.rowcount == 1
+
+    def admins(self) -> int:
+        return self._q("SELECT COUNT(*) AS n FROM users WHERE role = 'admin'")[0]["n"]
 
     def has_users(self) -> bool:
         return bool(self._q("SELECT 1 FROM users LIMIT 1"))

@@ -1,0 +1,14 @@
+# People: https://FLEET_DOMAIN/ with a certificate browsers trust (Let's
+# Encrypt; for "localhost" Caddy's own). Caddy talks to the fleet server over
+# TLS, trusting only the server's own CA, and passes the visitor's address
+# (X-Forwarded-For) for the login limits.
+{$FLEET_DOMAIN} {
+	encode gzip
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy https://fleet:8443 {
+		transport http {
+			tls_trusted_ca_certs /fleet-ca.crt
+			tls_server_name {$FLEET_DOMAIN}
+		}
+	}
+}

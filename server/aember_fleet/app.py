@@ -45,7 +45,14 @@ TOKEN_TTL = 900  # s: device access tokens
 ADMIN_TTL = 12 * 3600  # s: admin sessions (`aember-fleet login`)
 UNCLAIMED_TTL = 7 * 24 * 3600  # s: an unclaimed device is forgotten after
 CLAIM_FAILURES = 10  # wrong claim codes per minute before 429
-DEFAULT_USER = ("admin", "admin")  # created on first start; change it
+DEFAULT_USER = ("admin", "admin")  # created on first start; must be changed
+# $AEMBER_FLEET_ADMIN_PASSWORD (8+ characters) on the first start: the
+# admin's password instead, nothing to change (deployment scripts).
+ADMIN_PASSWORD_ENV = "AEMBER_FLEET_ADMIN_PASSWORD"
+LOGIN_WINDOW = 15 * 60  # failed logins counted over this many seconds
+LOGIN_FAILURES_PER_USER = 5  # then 429 for that user name
+LOGIN_FAILURES_PER_IP = 20  # then 429 for that address
+ROLES = ("admin", "viewer")  # viewer: sees everything, changes nothing
 ARCH_RE = re.compile(r"[a-z0-9_]+(-[a-z0-9_]+)*")
 # s: how often agents ask (AEMBER_FLEET_POLL_INTERVAL; tests use less)
 POLL_INTERVAL = int(os.environ.get("AEMBER_FLEET_POLL_INTERVAL", "60"))
@@ -58,7 +65,7 @@ class DataDir:
     """Everything the server keeps: data/fleet.db, data/token.secret,
     data/admin.token, data/release.pub, data/artifacts/."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, admin_password: str | None = None):
         self.path = Path(path)
         self.artifacts = self.path / "artifacts"
         self.artifacts.mkdir(parents=True, exist_ok=True)
@@ -67,7 +74,24 @@ class DataDir:
         self.admin_token = self._read_or_create("admin.token")
         if not self.store.has_users():
             name, password = DEFAULT_USER
-            self.store.set_user(name, security.hash_password(password))
+            chosen = admin_password or os.environ.get(ADMIN_PASSWORD_ENV, "")
+            if len(chosen) >= 8:
+                self.store.add_user(
+                    name, security.hash_password(chosen), "admin", False
+                )
+            else:
+                self.store.add_user(
+                    name, security.hash_password(password), "admin", True
+                )
+        else:
+            # Servers from before: an admin still on "admin" must change it.
+            u = self.store.user(DEFAULT_USER[0])
+            if (
+                u is not None
+                and not u["must_change"]
+                and security.check_password(u["password"], DEFAULT_USER[1])
+            ):
+                self.store.set_password(u["name"], u["password"], True)
         release_pub = self.path / "release.pub"
         if not release_pub.is_file():
             raise FileNotFoundError(
@@ -122,7 +146,13 @@ class Login(BaseModel):
 
 
 class Password(BaseModel):
-    password: str = Field(min_length=8)
+    password: str = Field(min_length=8, max_length=256)
+
+
+class NewUser(BaseModel):
+    name: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{0,31}$")
+    password: str = Field(min_length=8, max_length=256)
+    role: str = Field(pattern=r"^(admin|viewer)$")
 
 
 class Claim(BaseModel):
@@ -173,19 +203,55 @@ def create_app(data_path: Path) -> FastAPI:
             raise HTTPException(401, "invalid or expired token")
         return device
 
-    def admin_user(authorization: str | None = Header(None)) -> str:
-        """The admin token (data/admin.token: scripts) or a session of a
-        user (`aember-fleet login`)."""
+    def session(authorization: str | None = Header(None)) -> dict:
+        """Who calls: the admin token (data/admin.token: scripts) or a
+        user's session (`aember-fleet login`, the web page). A session names
+        the user and its password's generation: a new password ends it."""
         token = bearer(authorization)
         if hmac.compare_digest(token, data.admin_token):
-            return "admin-token"
+            return {"name": "admin-token", "role": "admin", "must_change": False}
         subject = security.check_token(data.token_secret, token) or ""
-        if subject.startswith("user:") and store.user_password(subject[5:]):
-            return subject[5:]
-        raise HTTPException(401, "log in (aember-fleet login) or use the admin token")
+        kind, _, rest = subject.partition(":")
+        name, _, generation = rest.rpartition(":")
+        u = store.user(name) if kind == "user" and name else None
+        if u is None or str(u["generation"]) != generation:
+            raise HTTPException(
+                401, "log in (aember-fleet login) or use the admin token"
+            )
+        return {"name": name, "role": u["role"], "must_change": bool(u["must_change"])}
+
+    def viewer_user(who: dict = Depends(session)) -> dict:
+        if who["must_change"]:
+            raise HTTPException(
+                403, "change the default password first (aember-fleet passwd)"
+            )
+        return who
+
+    def admin_user(who: dict = Depends(viewer_user)) -> str:
+        if who["role"] != "admin":
+            raise HTTPException(403, "this needs an admin (you are a viewer)")
+        return who["name"]
 
     def admin_auth(user: str = Depends(admin_user)) -> None:
         pass
+
+    def viewer_auth(who: dict = Depends(viewer_user)) -> None:
+        pass
+
+    login_failures: dict[str, list[float]] = {}
+
+    def login_blocked(keys: list[str], now: float) -> bool:
+        for key in keys:
+            recent = [t for t in login_failures.get(key, []) if t > now - LOGIN_WINDOW]
+            login_failures[key] = recent
+            limit = (
+                LOGIN_FAILURES_PER_IP
+                if key.startswith("ip:")
+                else LOGIN_FAILURES_PER_USER
+            )
+            if len(recent) >= limit:
+                return True
+        return False
 
     claim_failures: list[float] = []
 
@@ -339,23 +405,89 @@ def create_app(data_path: Path) -> FastAPI:
         return {"token": token, "group": body.group, "uses": body.uses}
 
     @app.post("/api/v1/admin/login")
-    def login(body: Login):
-        stored = store.user_password(body.user)
-        if stored is None or not security.check_password(stored, body.password):
+    def login(body: Login, request: Request):
+        now = time.time()
+        ip = request.client.host if request.client else "?"
+        keys = [f"user:{body.user}", f"ip:{ip}"]
+        # Counted before the password is checked: no guessing past the limit.
+        if login_blocked(keys, now):
+            raise HTTPException(
+                429, "too many failed logins; wait 15 minutes and try again"
+            )
+        u = store.user(body.user)
+        if u is None or not security.check_password(u["password"], body.password):
+            for key in keys:
+                login_failures.setdefault(key, []).append(now)
             raise HTTPException(401, "wrong user or password")
+        login_failures.pop(keys[0], None)
         return {
             "token": security.make_token(
-                data.token_secret, f"user:{body.user}", ADMIN_TTL
+                data.token_secret, f"user:{u['name']}:{u['generation']}", ADMIN_TTL
             ),
             "expires_in": ADMIN_TTL,
-            "default_password": body.password == DEFAULT_USER[1],
+            "role": u["role"],
+            "must_change": bool(u["must_change"]),
+            "default_password": bool(u["must_change"]),  # older clients
         }
 
     @app.put("/api/v1/admin/password")
-    def set_password(body: Password, user: str = Depends(admin_user)):
-        if user == "admin-token":
+    def set_password(body: Password, who: dict = Depends(session)):
+        if who["name"] == "admin-token":
             raise HTTPException(422, "log in as a user to change its password")
-        store.set_user(user, security.hash_password(body.password))
+        u = store.user(who["name"])
+        if security.check_password(u["password"], body.password):
+            raise HTTPException(422, "choose a new password")
+        store.set_password(who["name"], security.hash_password(body.password), False)
+        # This session ended with the old password: a new one.
+        return {
+            "ok": True,
+            "token": security.make_token(
+                data.token_secret,
+                f"user:{who['name']}:{u['generation'] + 1}",
+                ADMIN_TTL,
+            ),
+        }
+
+    @app.get("/api/v1/admin/users", dependencies=[Depends(admin_auth)])
+    def users():
+        return {
+            "users": [
+                {
+                    "name": u["name"],
+                    "role": u["role"],
+                    "must_change": bool(u["must_change"]),
+                }
+                for u in store.users()
+            ]
+        }
+
+    @app.post("/api/v1/admin/users", dependencies=[Depends(admin_auth)])
+    def add_user(body: NewUser):
+        # A first password the person changes when they log in.
+        if not store.add_user(
+            body.name, security.hash_password(body.password), body.role, True
+        ):
+            raise HTTPException(409, f"{body.name} exists")
+        return {"ok": True}
+
+    @app.put("/api/v1/admin/users/{name}/password")
+    def reset_password(name: str, body: Password, me: str = Depends(admin_user)):
+        if store.user(name) is None:
+            raise HTTPException(404, f"no user {name}")
+        # Forgotten password: an admin sets a temporary one, to be changed.
+        store.set_password(name, security.hash_password(body.password), name != me)
+        return {"ok": True}
+
+    @app.delete("/api/v1/admin/users/{name}")
+    def remove_user(name: str, me: str = Depends(admin_user)):
+        u = store.user(name)
+        if u is None:
+            raise HTTPException(404, f"no user {name}")
+        if name == me:
+            raise HTTPException(422, "you can't remove yourself")
+        if u["role"] == "admin" and store.admins() <= 1:
+            raise HTTPException(422, "the last admin stays")
+        store.remove_user(name)
         return {"ok": True}
 
     @app.post("/api/v1/admin/claim", dependencies=[Depends(admin_auth)])
@@ -392,7 +524,7 @@ def create_app(data_path: Path) -> FastAPI:
             "desired": store.desired(row),
         }
 
-    @app.get("/api/v1/admin/devices", dependencies=[Depends(admin_auth)])
+    @app.get("/api/v1/admin/devices", dependencies=[Depends(viewer_auth)])
     def devices():
         return {"devices": [device_view(d) for d in store.devices()]}
 
@@ -447,7 +579,7 @@ def create_app(data_path: Path) -> FastAPI:
         os.replace(tmp, data.artifacts / f"{artifact_id}.squashfs")
         return {"artifact": artifact_id}
 
-    @app.get("/api/v1/admin/artifacts", dependencies=[Depends(admin_auth)])
+    @app.get("/api/v1/admin/artifacts", dependencies=[Depends(viewer_auth)])
     def artifacts():
         return {
             "artifacts": [
@@ -472,7 +604,7 @@ def create_app(data_path: Path) -> FastAPI:
         store.assign(kind, tgt, body.container, body.version)
         return {"ok": True}
 
-    @app.get("/api/v1/admin/assignments", dependencies=[Depends(admin_auth)])
+    @app.get("/api/v1/admin/assignments", dependencies=[Depends(viewer_auth)])
     def assignments():
         return {
             "assignments": [

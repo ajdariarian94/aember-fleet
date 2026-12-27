@@ -6,6 +6,7 @@
 const $ = (id) => document.getElementById(id);
 const TOKEN = "aember-fleet-token";
 const USER = "aember-fleet-user";
+const ROLE = "aember-fleet-role";
 
 function token() { return sessionStorage.getItem(TOKEN); }
 
@@ -27,6 +28,10 @@ async function api(method, path, body) {
   try { data = await r.json(); } catch { /* empty body */ }
   if (r.status === 401 && path !== "/api/v1/admin/login") {
     logout("Your session ended: log in again.");
+    throw new Error("logged out");
+  }
+  if (r.status === 403 && String(data.detail).includes("change the default password")) {
+    enter(sessionStorage.getItem(USER) || "admin", true);  // e.g. after a reload
     throw new Error("logged out");
   }
   if (!r.ok) {
@@ -107,6 +112,9 @@ function renderAssignments(assignments) {
     const tr = el("tr");
     tr.append(el("td", `${a.kind} ${a.target}`), el("td", a.container), el("td", a.version));
     const td = el("td");
+    tr.append(td);
+    body.append(tr);
+    if (!isAdmin()) continue;
     const b = el("button", "Remove", "link");
     b.type = "button";
     b.addEventListener("click", () => act(
@@ -114,20 +122,56 @@ function renderAssignments(assignments) {
         { container: a.container, [a.kind]: a.target }),
       `${a.container} no longer assigned to ${a.kind} ${a.target}`));
     td.append(b);
+  }
+}
+
+function isAdmin() { return sessionStorage.getItem(ROLE) === "admin"; }
+
+function renderUsers(users) {
+  const body = $("users");
+  body.replaceChildren();
+  const me = sessionStorage.getItem(USER);
+  for (const u of users) {
+    const tr = el("tr");
+    const role = el("td", u.role);
+    if (u.must_change) role.append(" ", el("span", "new password due", "badge warn"));
+    tr.append(el("td", u.name), role);
+    const td = el("td");
+    const reset = el("button", "Reset password", "link");
+    reset.type = "button";
+    reset.addEventListener("click", () => {
+      const pw = window.prompt(`A temporary password for ${u.name} (8+ characters); they choose their own at the next login:`);
+      if (!pw) return;
+      act(() => api("PUT", `/api/v1/admin/users/${encodeURIComponent(u.name)}/password`, { password: pw }),
+        `${u.name}'s password reset`);
+    });
+    td.append(reset);
+    if (u.name !== me) {
+      const rm = el("button", "Remove", "link");
+      rm.type = "button";
+      rm.addEventListener("click", () => {
+        if (!window.confirm(`Remove ${u.name}?`)) return;
+        act(() => api("DELETE", `/api/v1/admin/users/${encodeURIComponent(u.name)}`), `${u.name} removed`);
+      });
+      td.append(rm);
+    }
     tr.append(td);
     body.append(tr);
   }
 }
 
 async function refresh() {
-  const [d, a, s] = await Promise.all([
+  const admin = isAdmin();
+  const [d, a, s, u] = await Promise.all([
     api("GET", "/api/v1/admin/devices"),
     api("GET", "/api/v1/admin/artifacts"),
     api("GET", "/api/v1/admin/assignments"),
+    admin ? api("GET", "/api/v1/admin/users") : Promise.resolve({ users: [] }),
   ]);
   renderDevices(d.devices);
   renderReleases(a.artifacts);
   renderAssignments(s.assignments);
+  if (admin) renderUsers(u.users);
 }
 
 async function act(fn, done) {
@@ -140,17 +184,29 @@ async function act(fn, done) {
   }
 }
 
-function enter(user) {
+function enter(user, mustChange = false) {
   $("login-view").hidden = true;
   $("app-view").hidden = false;
   $("who").hidden = false;
-  $("user").textContent = user;
-  refresh().catch((e) => { if (e.message !== "logged out") show(e.message, true); });
+  const role = sessionStorage.getItem(ROLE) || "admin";
+  $("user").textContent = `${user} (${role})`;
+  // A default or reset password: only the change until it's done.
+  for (const e of document.querySelectorAll("#app-view > :not(#password)")) {
+    e.hidden = mustChange || (e.classList.contains("admin-only") && role !== "admin");
+  }
+  $("password").hidden = !mustChange;
+  $("must-change").hidden = !mustChange;
+  $("hide-password").hidden = mustChange;
+  $("show-password").hidden = mustChange;
+  if (!mustChange) {
+    refresh().catch((e) => { if (e.message !== "logged out") show(e.message, true); });
+  }
 }
 
 function logout(text = "") {
   sessionStorage.removeItem(TOKEN);
   sessionStorage.removeItem(USER);
+  sessionStorage.removeItem(ROLE);
   $("app-view").hidden = true;
   $("who").hidden = true;
   $("login-view").hidden = false;
@@ -165,9 +221,10 @@ $("login").addEventListener("submit", async (ev) => {
       { user: f.user.value, password: f.password.value });
     sessionStorage.setItem(TOKEN, r.token);
     sessionStorage.setItem(USER, f.user.value);
+    sessionStorage.setItem(ROLE, r.role || "admin");
     f.password.value = "";
-    show(r.default_password ? "This is the default password: change it (top right)." : "");
-    enter(f.user.value);
+    show("");
+    enter(f.user.value, !!r.must_change);
   } catch (e) {
     show(e.message, true);
   }
@@ -199,9 +256,10 @@ $("password").addEventListener("submit", (ev) => {
   const f = ev.target;
   if (f.password.value !== f.again.value) { show("The passwords differ", true); return; }
   act(async () => {
-    await api("PUT", "/api/v1/admin/password", { password: f.password.value });
+    const r = await api("PUT", "/api/v1/admin/password", { password: f.password.value });
+    if (r.token) sessionStorage.setItem(TOKEN, r.token);  // the old one ended
     f.reset();
-    f.hidden = true;
+    enter(sessionStorage.getItem(USER) || "admin", false);
   }, "Password changed");
 });
 
@@ -209,6 +267,17 @@ $("show-password").addEventListener("click", () => { $("password").hidden = fals
 $("hide-password").addEventListener("click", () => { $("password").hidden = true; });
 $("logout").addEventListener("click", () => logout());
 $("refresh").addEventListener("click", () => act(async () => {}, ""));
+
+$("add-user").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const name = f.name.value;
+  act(async () => {
+    await api("POST", "/api/v1/admin/users",
+      { name, role: f.role.value, password: f.password.value });
+    f.reset();
+  }, `${name} added: they choose their own password at the first login`);
+});
 
 if (token()) enter(sessionStorage.getItem(USER) || "admin"); else logout();
 setInterval(() => { if (token() && document.visibilityState === "visible") refresh().catch(() => {}); }, 10000);

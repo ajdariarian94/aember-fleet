@@ -44,8 +44,15 @@ def _write_private(path: Path, data: bytes) -> None:
         f.write(data)
 
 
-def init(data: Path, name: str, ips: list[str], release_key: Path) -> None:
-    """TLS CA + server certificate, release key pair, admin token."""
+def init(
+    data: Path,
+    name: str,
+    ips: list[str],
+    release_key: Path,
+    admin_password: str | None = None,
+) -> None:
+    """TLS CA + server certificate, release key pair, admin token, the user
+    admin (@p admin_password, or admin/admin to be changed at first login)."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -115,7 +122,10 @@ def init(data: Path, name: str, ips: list[str], release_key: Path) -> None:
 
     from .app import DataDir
 
-    DataDir(data)  # creates fleet.db, token.secret, admin.token
+    if admin_password is not None and len(admin_password) < 8:
+        raise SystemExit("--admin-password: at least 8 characters")
+    # Creates fleet.db, token.secret, admin.token and the admin.
+    DataDir(data, admin_password)
     print(f"fleet data:        {data}")
     print(f"server name:       {name} {' '.join(ips)}")
     print(
@@ -126,7 +136,7 @@ def init(data: Path, name: str, ips: list[str], release_key: Path) -> None:
     print(f"admin token:       {data / 'admin.token'}")
 
 
-def serve(data: Path, port: int, host: str) -> None:
+def serve(data: Path, port: int, host: str, trusted_proxy: str | None = None) -> None:
     import uvicorn
 
     os.environ["AEMBER_FLEET_DATA"] = str(data)
@@ -137,6 +147,11 @@ def serve(data: Path, port: int, host: str) -> None:
         port=port,
         ssl_certfile=str(data / "tls" / "server.crt"),
         ssl_keyfile=str(data / "tls" / "server.key"),
+        # Behind a reverse proxy (deploy/: Caddy for the web page): the
+        # visitor's address from X-Forwarded-For, but only from that proxy
+        # (devices connect directly; they can't fake their address).
+        proxy_headers=trusted_proxy is not None,
+        forwarded_allow_ips=trusted_proxy or "",
     )
 
 
@@ -251,13 +266,33 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name", required=True, help="the server's DNS name (certificate)")
     p.add_argument("--ip", action="append", default=[], help="also valid for this IP")
     p.add_argument("--release-key", type=Path, default=Path("release.key"))
+    p.add_argument(
+        "--admin-password",
+        default=os.environ.get("AEMBER_FLEET_ADMIN_PASSWORD"),
+        help="the admin's password (default: admin, changed at first login)",
+    )
     p = sub.add_parser("serve")
     p.add_argument("--port", type=int, default=8443)
     p.add_argument("--host", default="0.0.0.0")
+    p.add_argument(
+        "--trusted-proxy",
+        default=os.environ.get("AEMBER_FLEET_TRUSTED_PROXY"),
+        help="the reverse proxy's address: its X-Forwarded-For is believed",
+    )
     p = sub.add_parser("login")
     p.add_argument("--user", default="admin")
     p.add_argument("--password", help="default: asked (AEMBER_FLEET_PASSWORD)")
     sub.add_parser("passwd")
+    sub.add_parser("users")
+    p = sub.add_parser("user-add")
+    p.add_argument("name")
+    p.add_argument("--role", choices=("admin", "viewer"), default="viewer")
+    p.add_argument("--password", help="the first password (default: asked)")
+    p = sub.add_parser("user-remove")
+    p.add_argument("name")
+    p = sub.add_parser("user-reset", help="a temporary password, changed at login")
+    p.add_argument("name")
+    p.add_argument("--password", help="default: asked")
     p = sub.add_parser("claim")
     p.add_argument("code", help="the code the device shows, e.g. K7QF-29XM")
     p.add_argument("--group", default="default")
@@ -287,10 +322,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     if a.cmd == "init":
-        init(a.data, a.name, a.ip, a.release_key)
+        init(a.data, a.name, a.ip, a.release_key, a.admin_password)
         return 0
     if a.cmd == "serve":
-        serve(a.data, a.port, a.host)
+        serve(a.data, a.port, a.host, a.trusted_proxy)
         return 0
     ca = a.ca or (
         str(a.data / "tls" / "ca.crt") if (a.data / "tls" / "ca.crt").exists() else None
@@ -303,8 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         out = login(a.server, ca, a.user, password)
         print(f"Logged in as {a.user} ({out['expires_in'] // 3600} h).")
-        if out.get("default_password"):
-            print("This is the default password: change it with `aember-fleet passwd`.")
+        if out.get("must_change"):
+            print("Change this password before anything else: `aember-fleet passwd`.")
         return 0
     token = a.token or read_session(a.server)
     if token is None:
@@ -313,11 +348,45 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("not logged in: aember-fleet login")
         token = token_file.read_text().strip()
     admin = Admin(a.server, token, ca)
-    if a.cmd == "passwd":
-        new = getpass.getpass("new password: ")
+
+    def new_password(prompt: str = "new password: ") -> str:
+        new = getpass.getpass(prompt)
         if new != getpass.getpass("again: "):
             raise SystemExit("the passwords differ")
+        return new
+
+    if a.cmd == "passwd":
+        new = new_password()
         out = admin.call("PUT", "/api/v1/admin/password", {"password": new})
+        # The old session ended with the old password: keep the new one.
+        s = json.loads(session_file().read_text()) if session_file().is_file() else {}
+        if out.get("token") and s.get("server") == a.server.rstrip("/"):
+            s["token"] = out.pop("token")
+            _write_private(session_file(), json.dumps(s).encode())
+        out.pop("token", None)
+    elif a.cmd == "users":
+        out = admin.call("GET", "/api/v1/admin/users")
+    elif a.cmd == "user-add":
+        out = admin.call(
+            "POST",
+            "/api/v1/admin/users",
+            {
+                "name": a.name,
+                "role": a.role,
+                "password": a.password or new_password(f"{a.name}'s first password: "),
+            },
+        )
+    elif a.cmd == "user-remove":
+        out = admin.call("DELETE", f"/api/v1/admin/users/{a.name}")
+    elif a.cmd == "user-reset":
+        out = admin.call(
+            "PUT",
+            f"/api/v1/admin/users/{a.name}/password",
+            {
+                "password": a.password
+                or new_password(f"{a.name}'s temporary password: ")
+            },
+        )
     elif a.cmd == "claim":
         out = admin.call(
             "POST", "/api/v1/admin/claim", {"code": a.code, "group": a.group}

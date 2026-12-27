@@ -34,19 +34,25 @@ docker run -d -p 8443:8443 -u $(id -u) -v $PWD/fleet/data:/data aember-fleet
 ```
 
 Keep `release.key` off the server. Log in (the first start creates the
-user `admin` with the password `admin`: change it), then claim devices by
-the code they show:
+user `admin` with the password `admin`, which must be changed before
+anything else; `init --admin-password` sets one instead), then claim
+devices by the code they show:
 
 ```bash
 aember-fleet login                     # asks the password; session in ~/.config/aember-fleet
-aember-fleet passwd                    # do this first
+aember-fleet passwd                    # required after admin/admin
 aember-fleet devices                   # unclaimed ones list their claim_code
 aember-fleet claim K7QF-29XM --group home
+aember-fleet user-add anna --role viewer   # admins change things, viewers look
 ```
+
+For customers, one server each with its own address, CA, release key pair
+and users, behind Caddy for a browser-trusted certificate:
+[deploy/README.md](deploy/README.md) (`deploy/new-customer.sh NAME DOMAIN`).
 
 Or in a browser: `https://<server>:8443/` is the same as a page (log in,
 change the password, claim by code, see each device's state and versions,
-assign uploaded releases to a group or device). Uploading stays on the
+assign uploaded releases to a group or device, manage users). Uploading stays on the
 command line, where the release key is. The page is static
 (`server/aember_fleet/web/`, no build step) on the same API; its session
 lasts while the tab is open.

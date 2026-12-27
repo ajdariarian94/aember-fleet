@@ -14,8 +14,20 @@ def login(client, user="admin", password="admin"):
     return r
 
 
+TEST_PASSWORD = "a-test-secret"
+
+
 def session(client):
+    """The admin's session, past the first login's password change."""
+    r = login(client, password=TEST_PASSWORD)
+    if r.status_code == 200:
+        return {"Authorization": "Bearer " + r.json()["token"]}
     r = login(client)
+    assert r.status_code == 200, r.text
+    first = {"Authorization": "Bearer " + r.json()["token"]}
+    r = client.put(
+        "/api/v1/admin/password", json={"password": TEST_PASSWORD}, headers=first
+    )
     assert r.status_code == 200, r.text
     return {"Authorization": "Bearer " + r.json()["token"]}
 

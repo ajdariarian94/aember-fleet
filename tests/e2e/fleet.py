@@ -200,7 +200,8 @@ def device_image(
     """A copy of the packed image with aember-auth and the agent installed
     and set up for @p server (a join token for one device); @p extra: more
     files (path in the image -> content)."""
-    files = {**(extra or {}),
+    files = {
+        **(extra or {}),
         "/etc/aember/auth/auth.json": json.dumps(
             {
                 "server": server.url,
@@ -235,6 +236,28 @@ class AppVersion:
         self.image = image  # the SquashFS in it (what the device installs)
 
 
+def without_host_hooks(lxc: str) -> tuple[str, list[str]]:
+    """@p lxc without lxc.hook.* / lxc.include lines (aember's containerd
+    refuses them in unsigned packages), and the bind-mount sources under
+    /run or /var/lib a hook created, as host_dirs (what containerd now
+    creates before the start).
+
+    Regression: an image whose aember-stats still had its pre-start hook
+    made every derived (unsigned) version fail to install."""
+    kept, dirs, hooked = [], [], False
+    for line in lxc.splitlines():
+        key = line.split("=", 1)[0].strip()
+        if key.startswith("lxc.hook.") or key == "lxc.include":
+            hooked = True
+            continue
+        kept.append(line)
+        if key == "lxc.mount.entry" and "optional" not in line:
+            src = line.split("=", 1)[1].split()[0]
+            if src.startswith(("/run/", "/var/lib/")):
+                dirs.append(src)
+    return "\n".join(kept) + "\n", dirs if hooked else []
+
+
 def app_versions(system: System, versions: dict[str, bool]) -> dict[str, AppVersion]:
     """aember-stats packages derived from the installed one (version -> runs
     or not): each rootfs gets /fleet-e2e-version; one that doesn't run has a
@@ -244,7 +267,13 @@ def app_versions(system: System, versions: dict[str, bool]) -> dict[str, AppVers
     shutil.rmtree(work, ignore_errors=True)
     original = system.image_copy_out(APP_IMAGE, work / "original.squashfs")
     config = system.container_config(APP)
-    lxc = system.image_file(f"/var/lib/aember/{APP}/lxc.container.conf") or ""
+    lxc, host_dirs = without_host_hooks(
+        system.image_file(f"/var/lib/aember/{APP}/lxc.container.conf") or ""
+    )
+    have = config.get("host_dirs", [])
+    paths = {d if isinstance(d, str) else d.get("path") for d in have}
+    if missing := [d for d in host_dirs if d not in paths]:
+        config = dict(config, host_dirs=[*have, *missing])
     root = work / "root"
     subprocess.run(
         ["unsquashfs", "-no-xattrs", "-d", str(root), str(original)],
@@ -476,9 +505,7 @@ def fleet_system_update(system: System) -> None:
         )
         # The new system is this device's slot a (with auth and the agent
         # set up) as another version, like a board's next release.
-        update = derived_system_image(
-            system, system.name, version, source_disk=disk
-        )
+        update = derived_system_image(system, system.name, version, source_disk=disk)
         server.upload(update, SYSTEM, version)
         with system.boot(rootfs=disk, snapshot=False) as vm:
             boot_up(system, vm)

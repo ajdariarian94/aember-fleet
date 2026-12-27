@@ -181,3 +181,29 @@ jobs:
         with:
           name: e2e-consoles
           path: aember/build/system-tests/x64-poky-linux/*.log
+
+  qemu:
+    name: QEMU check (in released aember)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build squashfs-tools e2fsprogs qemu-system-x86
+      - name: SDK version
+        id: sdk
+        run: echo "version=$(sed -n 's/^RESOURCES_VERSION = "\(.*\)"/\1/p' aember-cli/run.py)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: build/aember-resources/x64-poky-linux/sdk
+          key: aember-sdk-x64-poky-linux-v${{ steps.sdk.outputs.version }}
+      # Build and pack for x64, then boot it in the aember release the
+      # project names (aember-build-helper's `run.py qemu`): passes once
+      # containerd reports the container running. No KVM: generous timeout.
+      - name: Build and pack
+        run: python3 aember-cli/run.py all -a x64-poky-linux
+      - name: Boot in aember
+        run: python3 aember-cli/run.py qemu --check --timeout 600

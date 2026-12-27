@@ -118,7 +118,9 @@ def init(data: Path, name: str, ips: list[str], release_key: Path) -> None:
     DataDir(data)  # creates fleet.db, token.secret, admin.token
     print(f"fleet data:        {data}")
     print(f"server name:       {name} {' '.join(ips)}")
-    print(f"devices' CA:       {tls / 'ca.crt'}  (into the board's /etc/aember/auth/ca.pem)")
+    print(
+        f"devices' CA:       {tls / 'ca.crt'}  (into the board's /etc/aember/auth/ca.pem)"
+    )
     print(f"release public key {pub}  (into the board's /etc/aember/fleet/fleet.json)")
     print(f"release key:       {release_key}  (keep it off the server)")
     print(f"admin token:       {data / 'admin.token'}")
@@ -144,10 +146,19 @@ class Admin:
         self.token = token
         self.ctx = ssl.create_default_context(cafile=ca) if ca else None
 
-    def call(self, method: str, path: str, body=None, raw: bytes | None = None,
-             headers: dict | None = None):
-        data = raw if raw is not None else (
-            json.dumps(body).encode() if body is not None else None)
+    def call(
+        self,
+        method: str,
+        path: str,
+        body=None,
+        raw: bytes | None = None,
+        headers: dict | None = None,
+    ):
+        data = (
+            raw
+            if raw is not None
+            else (json.dumps(body).encode() if body is not None else None)
+        )
         req = urllib.request.Request(self.server + path, data=data, method=method)
         req.add_header("Authorization", f"Bearer {self.token}")
         if raw is None and body is not None:
@@ -183,33 +194,56 @@ def read_session(server: str) -> str | None:
 
 def login(server: str, ca: str | None, user: str, password: str) -> dict:
     out = Admin(server, "", ca).call(
-        "POST", "/api/v1/admin/login", {"user": user, "password": password})
-    _write_private(session_file(), json.dumps(
-        {"server": server.rstrip("/"), "user": user, "token": out["token"]}).encode())
+        "POST", "/api/v1/admin/login", {"user": user, "password": password}
+    )
+    _write_private(
+        session_file(),
+        json.dumps(
+            {"server": server.rstrip("/"), "user": user, "token": out["token"]}
+        ).encode(),
+    )
     return out
 
 
-def upload(admin: Admin, image: Path, container: str, version: str, arch: str,
-           release_key: Path) -> dict:
+def upload(
+    admin: Admin,
+    image: Path,
+    container: str,
+    version: str,
+    arch: str,
+    release_key: Path,
+) -> dict:
     seed = security.unb64(release_key.read_text().strip())
     key = security.release_key_from_seed(seed)
     sha = security.sha256_file(image)
     manifest = security.canonical_manifest(
-        container, version, arch, sha, image.stat().st_size)
+        container, version, arch, sha, image.stat().st_size
+    )
     return admin.call(
-        "PUT", "/api/v1/admin/artifacts", raw=image.read_bytes(),
+        "PUT",
+        "/api/v1/admin/artifacts",
+        raw=image.read_bytes(),
         headers={
             "X-Aember-Manifest": security.b64(manifest.encode()),
             "X-Aember-Signature": security.sign_manifest(key, manifest),
             "Content-Type": "application/octet-stream",
-        })
+        },
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="aember-fleet", description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", type=Path, default=Path(os.environ.get("AEMBER_FLEET_DATA", "data")))
-    ap.add_argument("--server", default=os.environ.get("AEMBER_FLEET_SERVER", "https://localhost:8443"))
+    ap = argparse.ArgumentParser(
+        prog="aember-fleet",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument(
+        "--data", type=Path, default=Path(os.environ.get("AEMBER_FLEET_DATA", "data"))
+    )
+    ap.add_argument(
+        "--server",
+        default=os.environ.get("AEMBER_FLEET_SERVER", "https://localhost:8443"),
+    )
     ap.add_argument("--token", help="admin token (default: DATA/admin.token)")
     ap.add_argument("--ca", help="CA certificate (default: DATA/tls/ca.crt)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -258,10 +292,15 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "serve":
         serve(a.data, a.port, a.host)
         return 0
-    ca = a.ca or (str(a.data / "tls" / "ca.crt") if (a.data / "tls" / "ca.crt").exists() else None)
+    ca = a.ca or (
+        str(a.data / "tls" / "ca.crt") if (a.data / "tls" / "ca.crt").exists() else None
+    )
     if a.cmd == "login":
-        password = a.password or os.environ.get("AEMBER_FLEET_PASSWORD") or getpass.getpass(
-            f"{a.user}@{a.server} password: ")
+        password = (
+            a.password
+            or os.environ.get("AEMBER_FLEET_PASSWORD")
+            or getpass.getpass(f"{a.user}@{a.server} password: ")
+        )
         out = login(a.server, ca, a.user, password)
         print(f"Logged in as {a.user} ({out['expires_in'] // 3600} h).")
         if out.get("default_password"):
@@ -280,14 +319,21 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("the passwords differ")
         out = admin.call("PUT", "/api/v1/admin/password", {"password": new})
     elif a.cmd == "claim":
-        out = admin.call("POST", "/api/v1/admin/claim", {"code": a.code, "group": a.group})
+        out = admin.call(
+            "POST", "/api/v1/admin/claim", {"code": a.code, "group": a.group}
+        )
     elif a.cmd == "join-token":
-        out = admin.call("POST", "/api/v1/admin/join-tokens",
-                         {"group": a.group, "uses": a.uses, "ttl_hours": a.ttl_hours})
+        out = admin.call(
+            "POST",
+            "/api/v1/admin/join-tokens",
+            {"group": a.group, "uses": a.uses, "ttl_hours": a.ttl_hours},
+        )
     elif a.cmd == "devices":
         out = admin.call("GET", "/api/v1/admin/devices")
     elif a.cmd == "group":
-        out = admin.call("PUT", f"/api/v1/admin/devices/{a.device}/group", {"group": a.group})
+        out = admin.call(
+            "PUT", f"/api/v1/admin/devices/{a.device}/group", {"group": a.group}
+        )
     elif a.cmd == "upload":
         out = upload(admin, a.image, a.container, a.version, a.arch, a.release_key)
     elif a.cmd == "artifacts":

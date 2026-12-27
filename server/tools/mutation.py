@@ -61,8 +61,9 @@ def markdown(per_module: dict[str, Counter], survivors: list[str]) -> str:
 
 def main(out: Path) -> int:
     jobs = str(max(1, (os.cpu_count() or 2) - 1))
-    subprocess.run(["mutmut", "run", "--max-children", jobs], check=True,
-                   stdout=subprocess.DEVNULL)
+    subprocess.run(
+        ["mutmut", "run", "--max-children", jobs], check=True, stdout=subprocess.DEVNULL
+    )
     res = subprocess.run(
         ["mutmut", "results", "--all", "true"],
         check=True,

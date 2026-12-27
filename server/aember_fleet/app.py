@@ -155,7 +155,6 @@ def finite(value):
     return value
 
 
-
 def create_app(data_path: Path) -> FastAPI:
     data = DataDir(data_path)
     store = data.store
@@ -196,6 +195,34 @@ def create_app(data_path: Path) -> FastAPI:
         if body.device is not None and store.device(body.device) is None:
             raise HTTPException(404, f"no device {body.device}")
         return ("group", body.group) if body.group else ("device", body.device)
+
+    # --- the admin web page (web/: static, the API does the rest) ----------
+
+    web = Path(__file__).parent / "web"
+    web_types = {
+        "index.html": "text/html",
+        "app.js": "text/javascript",
+        "app.css": "text/css",
+    }
+    web_headers = {
+        # Only its own script and style; no inline code, no framing.
+        "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-cache",
+    }
+
+    @app.get("/", include_in_schema=False)
+    def web_index():
+        return FileResponse(
+            web / "index.html", media_type="text/html", headers=web_headers
+        )
+
+    @app.get("/web/{name}", include_in_schema=False)
+    def web_file(name: str):
+        if name not in web_types:
+            raise HTTPException(404, "not found")
+        return FileResponse(web / name, media_type=web_types[name], headers=web_headers)
 
     @app.get("/api/v1/health")
     def health():
@@ -317,7 +344,9 @@ def create_app(data_path: Path) -> FastAPI:
         if stored is None or not security.check_password(stored, body.password):
             raise HTTPException(401, "wrong user or password")
         return {
-            "token": security.make_token(data.token_secret, f"user:{body.user}", ADMIN_TTL),
+            "token": security.make_token(
+                data.token_secret, f"user:{body.user}", ADMIN_TTL
+            ),
             "expires_in": ADMIN_TTL,
             "default_password": body.password == DEFAULT_USER[1],
         }
@@ -350,7 +379,11 @@ def create_app(data_path: Path) -> FastAPI:
             "id": row["id"],
             "name": row["name"],
             "claimed": claimed,
-            **({} if claimed else {"claim_code": security.claim_code(row["public_key"])}),
+            **(
+                {}
+                if claimed
+                else {"claim_code": security.claim_code(row["public_key"])}
+            ),
             "group": row["grp"],
             "arch": row["arch"],
             "enrolled": row["enrolled"],
@@ -363,7 +396,9 @@ def create_app(data_path: Path) -> FastAPI:
     def devices():
         return {"devices": [device_view(d) for d in store.devices()]}
 
-    @app.put("/api/v1/admin/devices/{device_id}/group", dependencies=[Depends(admin_auth)])
+    @app.put(
+        "/api/v1/admin/devices/{device_id}/group", dependencies=[Depends(admin_auth)]
+    )
     def set_group(device_id: str, body: GroupRequest):
         if not store.set_device_group(device_id, body.group):
             raise HTTPException(404, f"no device {device_id}")
@@ -378,11 +413,17 @@ def create_app(data_path: Path) -> FastAPI:
         try:
             manifest = security.unb64(x_aember_manifest).decode()
             fields = json.loads(manifest)
-            container, version, arch = fields["container"], fields["version"], fields["arch"]
+            container, version, arch = (
+                fields["container"],
+                fields["version"],
+                fields["arch"],
+            )
             sha256, size = fields["sha256"], int(fields["size"])
         except (ValueError, KeyError, TypeError, OverflowError):  # int(1e400)
             raise HTTPException(422, "X-Aember-Manifest: base64 of a release manifest")
-        if manifest != security.canonical_manifest(container, version, arch, sha256, size):
+        if manifest != security.canonical_manifest(
+            container, version, arch, sha256, size
+        ):
             raise HTTPException(422, "manifest is not in canonical form")
         if not security.verify(data.release_pub, manifest.encode(), x_aember_signature):
             raise HTTPException(403, "release signature doesn't verify")
@@ -410,7 +451,10 @@ def create_app(data_path: Path) -> FastAPI:
     def artifacts():
         return {
             "artifacts": [
-                {k: a[k] for k in ("id", "container", "version", "arch", "size", "created")}
+                {
+                    k: a[k]
+                    for k in ("id", "container", "version", "arch", "size", "created")
+                }
                 for a in store.artifacts()
             ]
         }
@@ -427,6 +471,20 @@ def create_app(data_path: Path) -> FastAPI:
         kind, tgt = target(body)
         store.assign(kind, tgt, body.container, body.version)
         return {"ok": True}
+
+    @app.get("/api/v1/admin/assignments", dependencies=[Depends(admin_auth)])
+    def assignments():
+        return {
+            "assignments": [
+                {
+                    "kind": a["target_kind"],
+                    "target": a["target"],
+                    "container": a["container"],
+                    "version": a["version"],
+                }
+                for a in store.assignments()
+            ]
+        }
 
     @app.post("/api/v1/admin/unassign", dependencies=[Depends(admin_auth)])
     def unassign(body: Assign):

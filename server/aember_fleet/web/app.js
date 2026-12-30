@@ -201,6 +201,21 @@ function detailsRow(d) {
 
 const opened = new Set();  // device ids whose details are open (kept on refresh)
 
+// A waiting device, claimed from the list: for one without a screen.
+function claimButton(d) {
+  const b = el("button", "Claim", "primary small");
+  b.type = "button";
+  b.addEventListener("click", () => {
+    const group = window.prompt(`Claim ${d.name} (${d.claim_code}) into which group?\n\n`
+      + "Anyone who can reach this server can put a device in this list. Claim it only "
+      + "if it's yours: compare the code with the device's when it shows one.", "default");
+    if (!group || !group.trim()) return;
+    act(() => api("POST", "/api/v1/admin/claim", { code: d.claim_code, group: group.trim() }),
+      `${d.name} claimed into group ${group.trim()}`);
+  });
+  return b;
+}
+
 function renderDevices(devices) {
   const body = $("devices");
   body.replaceChildren();
@@ -212,6 +227,7 @@ function renderDevices(devices) {
       state.append(el("span", "claimed", "badge good"));
     } else {
       state.append(el("span", "waiting", "badge warn"), " ", el("span", d.claim_code, "code"));
+      if (isAdmin()) state.append(" ", claimButton(d));
     }
     tr.append(state, el("td", d.group || "—"), el("td", d.arch), el("td", ago(d.last_seen)));
     tr.append(el("td", running(d.status)));

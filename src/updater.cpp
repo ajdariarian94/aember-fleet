@@ -132,6 +132,26 @@ void Updater::LoadState() {
   }
 }
 
+nlohmann::json RunningServices(const nlohmann::json& status) {
+  std::map<std::string, nlohmann::json> by_name;
+  if (status.is_object() && status.contains("services") &&
+      status["services"].is_array()) {
+    for (const auto& s : status["services"]) {
+      const auto name = Text(s, "name");
+      if (name.empty() || name.size() > kMaxText) continue;
+      if (by_name.size() >= kMaxServices) break;
+      const bool container = Text(s, "type") == "container";
+      const auto state = Text(s, "state");
+      by_name[name] = {{"name", name},
+                       {"type", container ? "container" : "process"},
+                       {"state", state.size() > kMaxText ? "" : state}};
+    }
+  }
+  auto list = nlohmann::json::array();
+  for (auto& [name, s] : by_name) list.push_back(std::move(s));
+  return list;
+}
+
 void SyncDir(const std::string& dir) {
   const int fd = ::open(dir.empty() ? "." : dir.c_str(),
                         O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -208,7 +228,18 @@ nlohmann::json Updater::Status() const {
   }
   nlohmann::json out{{"containers", std::move(list)}};
   if (!system_status_.is_null()) out["system"] = system_status_;
+  if (!services_.is_null()) out["services"] = services_;
   return out;
+}
+
+void Updater::LoadServices() {
+  // PID 1 rewrites the file in place: a read may find it half-written, then
+  // the last good one stands.
+  std::ifstream in{config_.status_file};
+  const auto status = nlohmann::json::parse(in, nullptr, false);
+  if (status.is_object() && status.contains("services")) {
+    services_ = RunningServices(status);
+  }
 }
 
 int Updater::RunOnce() {
@@ -236,6 +267,7 @@ int Updater::RunOnce() {
     system_status_ = nullptr;
   }
   SaveState();
+  LoadServices();  // after the updates: what runs now
   if (auto r = fleet_.Report(Status()); !r) {
     std::cerr << "aember-fleet-agent: report: " << r.error() << '\n';
   }

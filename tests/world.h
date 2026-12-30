@@ -148,6 +148,7 @@ struct World {
     config.host_root = dir + "/host";
     config.state_file = dir + "/state/state.json";
     config.health_seconds = 3;
+    config.status_file = dir + "/aember-status.json";
   }
   ~World() { fs::remove_all(dir); }
 

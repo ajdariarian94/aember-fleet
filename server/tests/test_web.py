@@ -12,6 +12,8 @@ def test_page_and_files(fleet):
     assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
     assert r.headers["x-content-type-options"] == "nosniff"
     assert '<script src="/web/app.js"' in r.text
+    # Regression: an inline style, which the page's own CSP refuses.
+    assert "style=" not in r.text
     for name, kind in (("app.js", "text/javascript"), ("app.css", "text/css")):
         r = client.get(f"/web/{name}")
         assert r.status_code == 200 and r.headers["content-type"].startswith(kind)

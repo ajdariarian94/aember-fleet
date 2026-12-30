@@ -114,6 +114,9 @@ struct AgentConfig {
   std::string host_root = "/host";
   std::string state_file = "/var/lib/aember-fleet/state.json";
   int health_seconds = 20;
+  /// PID 1's status file (every service and container with its state);
+  /// aember-containerd binds the device's /var/log at /host-logs.
+  std::string status_file = "/host-logs/aember-status.json";
   /// Where system images are downloaded to, on the device (the agent sees
   /// it below host_root): the data partition, which has room.
   std::string system_inbox = "/var/lib/aember/system";
@@ -128,6 +131,14 @@ inline constexpr int kMaxInterrupts = 2;
 /// default 20); errors name the bad field.
 std::expected<AgentConfig, std::string> ParseAgentConfig(
     const nlohmann::json& j);
+
+/// What runs on the device, from PID 1's status (aember-status.json):
+/// [{"name", "type": "process" | "container", "state"}], sorted by name;
+/// entries that aren't what aember writes are left out. At most
+/// kMaxServices, no text over kMaxText bytes: it goes into every report.
+nlohmann::json RunningServices(const nlohmann::json& status);
+inline constexpr std::size_t kMaxServices = 256;
+inline constexpr std::size_t kMaxText = 128;
 
 /// fsync of a directory: makes a rename in it survive a power loss (the
 /// file's own fsync doesn't cover its directory entry).
@@ -147,7 +158,9 @@ class Updater {
   /// interval to wait before the next round.
   int RunOnce();
 
-  /// What the last round did, per container (also the status report).
+  /// The status report: what the last round did, per container the fleet
+  /// assigns ("containers"), the system update ("system"), and everything
+  /// that runs on the device ("services", if PID 1's status is readable).
   [[nodiscard]] nlohmann::json Status() const;
 
   /// Called with a directory after each rename in it that must survive a
@@ -166,6 +179,7 @@ class Updater {
   enum class Health { kHealthy, kUnhealthy, kInterrupted };
 
   void LoadContainers();
+  void LoadServices();
   void LoadState();
   void SaveState() const;
   void Recover();
@@ -197,6 +211,8 @@ class Updater {
   SystemControl* system_ = nullptr;
   /// The system's line in the status report: state, version, error.
   nlohmann::json system_status_;
+  /// RunningServices at the last readable status (null: never one).
+  nlohmann::json services_;
 };
 
 }  // namespace aember::fleet

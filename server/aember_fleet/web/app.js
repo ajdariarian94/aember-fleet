@@ -17,12 +17,13 @@ function show(text, error = false) {
   m.hidden = !text;
 }
 
-async function api(method, path, body) {
-  const headers = {};
+async function api(method, path, body, extra = {}) {
+  const headers = { ...extra };
   if (token()) headers.Authorization = "Bearer " + token();
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const raw = body instanceof Blob;
+  if (body !== undefined && !raw) headers["Content-Type"] = "application/json";
   const r = await fetch(path, {
-    method, headers, body: body === undefined ? undefined : JSON.stringify(body),
+    method, headers, body: body === undefined || raw ? body : JSON.stringify(body),
   });
   let data = {};
   try { data = await r.json(); } catch { /* empty body */ }
@@ -93,6 +94,79 @@ function stateBadge(state) {
   return el("span", s, `badge ${cls}`);
 }
 
+let releases = [];        // what the server has, oldest first
+const chosen = new Map();  // "device container" -> version picked, not sent yet
+
+// The agent can't replace itself (stopping it would cut the update off).
+const FIXED = new Set(["aember-fleet-agent"]);
+
+// The result of the last update, or that one is on its way.
+function updateText(d, item) {
+  const f = item.fleet;
+  const wanted = (d.desired || {})[item.name];
+  const last = f ? [f.state, f.error].filter(Boolean).join(": ") : "";
+  const settled = f && (f.version === wanted || f.state === "error"
+    || (f.failed_versions || []).includes(wanted));
+  if (wanted && !settled) return `waiting for the device: ${wanted}`;
+  return last || "—";
+}
+
+function updateControl(d, item) {
+  const td = el("td");
+  if (!isAdmin() || !d.claimed || item.type !== "container" || !item.state
+    || FIXED.has(item.name)) return td;
+  const now = item.fleet && item.fleet.version;
+  const failed = (item.fleet && item.fleet.failed_versions) || [];
+  const versions = releases
+    .filter((a) => a.container === item.name && a.arch === d.arch && a.version !== now)
+    .map((a) => a.version).reverse();  // newest first
+  if (!versions.length) return td;
+  const key = `${d.id} ${item.name}`;
+  const select = el("select");
+  select.setAttribute("aria-label", `Version of ${item.name}`);
+  for (const v of versions) {
+    const o = el("option", failed.includes(v) ? `${v} (failed here)` : v);
+    o.value = v;
+    o.disabled = failed.includes(v);  // the device won't try it again
+    select.append(o);
+  }
+  const usable = versions.filter((v) => !failed.includes(v));
+  if (usable.length) select.value = usable.includes(chosen.get(key)) ? chosen.get(key) : usable[0];
+  select.addEventListener("change", () => chosen.set(key, select.value));
+  const b = el("button", "Update", "primary small");
+  b.type = "button";
+  b.disabled = !usable.length;
+  b.addEventListener("click", () => {
+    const version = select.value;
+    if (!window.confirm(`Update ${item.name} on ${d.name} to ${version}?\n\n`
+      + "It restarts, and goes back to the old version by itself if the new one doesn't stay up. "
+      + `From now on this device follows its own version of ${item.name}, not its group's.`)) return;
+    chosen.delete(key);
+    act(() => api("POST", "/api/v1/admin/assign", { container: item.name, version, device: d.id }),
+      `${item.name} ${version} is on its way to ${d.name}`);
+  });
+  const row = el("div", null, "update");
+  row.append(select, b);
+  td.append(row);
+  return td;
+}
+
+// A release file (aember-build-helper's `aember sign`): one line of JSON with
+// the signed manifest, then the package. The server checks the signature.
+async function readRelease(file) {
+  const bad = new Error(`${file.name} is not a signed release: make one with "aember sign"`);
+  const start = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+  const end = start.indexOf(10);
+  if (end < 0) throw bad;
+  let header, fields;
+  try {
+    header = JSON.parse(new TextDecoder().decode(start.slice(0, end)));
+    fields = JSON.parse(atob(header.manifest));
+  } catch { throw bad; }
+  if (header.format !== "aember-release-v1" || typeof header.signature !== "string") throw bad;
+  return { header, fields, body: file.slice(end + 1, file.size, "application/octet-stream") };
+}
+
 function detailsRow(d) {
   const tr = el("tr", null, "details");
   const td = el("td");
@@ -107,7 +181,7 @@ function detailsRow(d) {
   }
   const table = el("table");
   const head = el("tr");
-  for (const h of ["Name", "Type", "State", "Version", "Last update"]) head.append(el("th", h));
+  for (const h of ["Name", "Type", "State", "Version", "Last update", ""]) head.append(el("th", h));
   const thead = el("thead");
   thead.append(head);
   const body = el("tbody");
@@ -115,10 +189,9 @@ function detailsRow(d) {
     const row = el("tr");
     const state = el("td");
     state.append(stateBadge(item.state));
-    const f = item.fleet;
     row.append(el("td", item.name), el("td", item.type === "process" ? "service" : "container"),
       state, el("td", versionText(item)),
-      el("td", f ? [f.state, f.error].filter(Boolean).join(": ") : "—"));
+      el("td", updateText(d, item)), updateControl(d, item));
     body.append(row);
   }
   table.append(thead, body);
@@ -240,7 +313,11 @@ async function refresh() {
     api("GET", "/api/v1/admin/assignments"),
     admin ? api("GET", "/api/v1/admin/users") : Promise.resolve({ users: [] }),
   ]);
-  renderDevices(d.devices);
+  releases = a.artifacts;
+  // Not under someone's open version list: the next round draws it.
+  if (!document.activeElement || !document.activeElement.closest(".details select")) {
+    renderDevices(d.devices);
+  }
   renderReleases(a.artifacts);
   renderAssignments(s.assignments);
   if (admin) renderUsers(u.users);
@@ -249,7 +326,7 @@ async function refresh() {
 async function act(fn, done) {
   try {
     await fn();
-    show(done);
+    show(typeof done === "function" ? done() : done);
     await refresh();
   } catch (e) {
     if (e.message !== "logged out") show(e.message, true);
@@ -313,11 +390,31 @@ $("claim").addEventListener("submit", (ev) => {
   }, `Claimed into group ${f.group.value}`);
 });
 
+$("upload").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  const button = f.querySelector("button");
+  const file = f.file.files[0];
+  let name = file.name;
+  button.disabled = true;
+  show(`Uploading ${name} …`);
+  act(async () => {
+    try {
+      const r = await readRelease(file);
+      name = `${r.fields.container} ${r.fields.version} (${r.fields.arch})`;
+      await api("PUT", "/api/v1/admin/artifacts", r.body, {
+        "X-Aember-Manifest": r.header.manifest, "X-Aember-Signature": r.header.signature,
+      });
+      f.reset();
+    } finally { button.disabled = false; }
+  }, () => `${name} uploaded: update a device under Details, or a group below`);
+});
+
 $("assign").addEventListener("submit", (ev) => {
   ev.preventDefault();
   const f = ev.target;
   const [container, version] = f.release.value.split("\u0000");
-  if (!version) { show("Upload a release first (aember-fleet upload)", true); return; }
+  if (!version) { show("Upload a release first", true); return; }
   act(() => api("POST", "/api/v1/admin/assign",
     { container, version, [f.kind.value]: f.target.value }),
   `${container} ${version} assigned to ${f.kind.value} ${f.target.value}`);

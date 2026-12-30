@@ -57,3 +57,7 @@ td { border-bottom: 1px solid var(--line); padding: 0.45rem 0.5rem; vertical-ali
 .details > td { background: var(--bg); padding: 0.4rem 1rem 0.9rem; }
 .details .hint { margin: 0.5rem 0 0; }
 #add-user { margin-top: 0.8rem; }
+.update { display: flex; gap: 0.4rem; justify-content: flex-end; }
+.update select { min-width: 7rem; padding: 0.2rem 0.4rem; }
+button.small { padding: 0.2rem 0.7rem; }
+button:disabled { opacity: 0.5; cursor: default; }

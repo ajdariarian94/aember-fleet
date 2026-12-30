@@ -62,3 +62,15 @@ def test_sha256_of_a_file_bigger_than_one_read(tmp_path):
     assert security.sha256_file(p) == hashlib.sha256(data).hexdigest()
     (tmp_path / "empty").write_bytes(b"")
     assert security.sha256_file(tmp_path / "empty") == hashlib.sha256(b"").hexdigest()
+
+
+def test_same_release_signature_as_aember_build_helper():
+    # aember-build-helper's `aember sign` has the same value in its tests.
+    manifest = security.canonical_manifest(
+        "hello", "1.2.0", "x64-poky-linux", "ab" * 32, 1234
+    )
+    key = security.release_key_from_seed(bytes(range(32)))
+    assert security.sign_manifest(key, manifest) == (
+        "BtcWggzm9aLcVm0ghg6o64lF45LZT95lW0l7JG4oFpcz6ZGUKQIpRuqp3ayDnr0K3uZL"
+        "TgeNvyKe2KdLqaTBCw=="
+    )

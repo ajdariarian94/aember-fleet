@@ -23,6 +23,10 @@ Admin (Authorization: Bearer <data/admin.token>):
     POST /api/v1/admin/unassign         {container, group | device}
     POST /api/v1/admin/remove           {container, group | device}: take an
                                         added container off the device(s)
+    POST /api/v1/admin/command          {device, action, container}: reboot or
+                                        poweroff, or start/stop/restart one
+                                        container; once, at the next check-in
+    GET  /api/v1/admin/commands         the last ones: who, what, when, result
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ POLL_INTERVAL = int(os.environ.get("AEMBER_FLEET_POLL_INTERVAL", "60"))
 SYSTEM = "aember-os"
 # A device without them is lost to the fleet: never removed.
 FLEET_CONNECTION = ("aember-auth", "aember-fleet-agent")
+COMMAND_TTL = 15 * 60  # s: a command the device didn't fetch by then is void
 
 
 class DataDir:
@@ -143,11 +148,23 @@ class Service(BaseModel):
     added: bool = False
 
 
+class CommandResult(BaseModel):
+    id: str = Field(max_length=64)
+    error: str = Field("", max_length=1024)  # "": done
+
+
 class Status(BaseModel):
     containers: list[dict] = []  # what the fleet assigned, and how it went
     # Everything that runs (None: an older agent that doesn't report it).
     services: list[Service] | None = Field(None, max_length=256)
     system: dict | None = None
+    commands: list[CommandResult] = Field([], max_length=256)
+
+
+class CommandRequest(BaseModel):
+    device: str
+    action: str = Field(pattern=r"^(reboot|poweroff|start|stop|restart)$")
+    container: str = Field("", max_length=128)
 
 
 class JoinTokenRequest(BaseModel):
@@ -185,6 +202,8 @@ class Assign(BaseModel):
     version: str | None = None
     group: str | None = None
     device: str | None = None
+    # assign: several devices at once, all or none.
+    devices: list[str] | None = Field(None, min_length=1, max_length=1000)
 
 
 # --- the app -------------------------------------------------------------------
@@ -204,7 +223,7 @@ def finite(value):
 def create_app(data_path: Path) -> FastAPI:
     data = DataDir(data_path)
     store = data.store
-    app = FastAPI(title="aember-fleet", version="0.1.1")
+    app = FastAPI(title="aember-fleet", version="0.2.0")
     app.state.data = data
 
     def bearer(authorization: str | None) -> str:
@@ -401,6 +420,10 @@ def create_app(data_path: Path) -> FastAPI:
             "remove": sorted(
                 c for c, v in store.desired(device).items() if v == REMOVED
             ),
+            "commands": [
+                {k: c[k] for k in ("id", "action", "container")}
+                for c in store.waiting_commands(device["id"])
+            ],
         }
 
     @app.get("/api/v1/device/artifacts/{artifact_id}")
@@ -412,7 +435,12 @@ def create_app(data_path: Path) -> FastAPI:
 
     @app.post("/api/v1/device/status")
     def status(body: Status, device=Depends(device_auth)):
-        store.report(device["id"], finite(body.model_dump(exclude_none=True)))
+        for c in body.commands:
+            store.finish_command(c.id, device["id"], c.error)
+        store.report(
+            device["id"],
+            finite(body.model_dump(exclude_none=True, exclude={"commands"})),
+        )
         return {"ok": True}
 
     # --- admin ---------------------------------------------------------------
@@ -524,6 +552,15 @@ def create_app(data_path: Path) -> FastAPI:
         claim_failures.append(now)
         raise HTTPException(404, f"no unclaimed device with code {code}")
 
+    def command_view(c) -> dict:
+        state = "waiting"
+        if c["finished"] is not None:
+            state = "failed" if c["error"] else "done"
+        elif c["expires"] <= time.time():
+            state = "expired"
+        keys = "id device_id action container created created_by finished error"
+        return {**{k: c[k] for k in keys.split()}, "state": state}
+
     def device_view(row) -> dict:
         claimed = bool(row["claimed"])
         wanted = store.desired(row)
@@ -543,6 +580,7 @@ def create_app(data_path: Path) -> FastAPI:
             "status": json.loads(row["status"]) if row["status"] else None,
             "desired": {c: v for c, v in wanted.items() if v != REMOVED},
             "remove": sorted(c for c, v in wanted.items() if v == REMOVED),
+            "commands": [command_view(c) for c in store.commands(5, row["id"])],
         }
 
     @app.get("/api/v1/admin/devices", dependencies=[Depends(viewer_auth)])
@@ -621,6 +659,15 @@ def create_app(data_path: Path) -> FastAPI:
             for a in store.artifacts()
         ):
             raise HTTPException(404, f"no artifact {body.container} {body.version}")
+        if body.devices is not None:
+            if body.group is not None or body.device is not None:
+                raise HTTPException(422, "give a group, a device or devices")
+            for d in body.devices:
+                if store.device(d) is None:
+                    raise HTTPException(404, f"no device {d}")
+            for d in body.devices:
+                store.assign("device", d, body.container, body.version)
+            return {"ok": True}
         kind, tgt = target(body)
         store.assign(kind, tgt, body.container, body.version)
         return {"ok": True}
@@ -632,6 +679,29 @@ def create_app(data_path: Path) -> FastAPI:
         kind, tgt = target(body)
         store.assign(kind, tgt, body.container, REMOVED)
         return {"ok": True}
+
+    @app.post("/api/v1/admin/command")
+    def command(body: CommandRequest, me: str = Depends(admin_user)):
+        device = store.device(body.device)
+        if device is None or not device["claimed"]:
+            raise HTTPException(404, f"no claimed device {body.device}")
+        whole_device = body.action in ("reboot", "poweroff")
+        if whole_device == bool(body.container):
+            raise HTTPException(
+                422, "a container for start, stop and restart; none for the device"
+            )
+        if body.container in FLEET_CONNECTION:
+            raise HTTPException(
+                422, f"{body.container} keeps the device in the fleet: hands off"
+            )
+        command_id = store.add_command(
+            body.device, body.action, body.container, me, COMMAND_TTL
+        )
+        return {"ok": True, "id": command_id}
+
+    @app.get("/api/v1/admin/commands", dependencies=[Depends(viewer_auth)])
+    def commands():
+        return {"commands": [command_view(c) for c in store.commands(100)]}
 
     @app.get("/api/v1/admin/assignments", dependencies=[Depends(viewer_auth)])
     def assignments():

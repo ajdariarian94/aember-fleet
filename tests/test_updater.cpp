@@ -205,6 +205,76 @@ int main() {
     v.RunOnce();
     CHECK_EQ(there.Echo()["state"].get<std::string>(), std::string{"updated"});
   }
+  {  // commands: each once, also when the server still lists it, a new agent
+     // starts, or the report got lost
+    World w;
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.control.busy = 3;  // containerd is starting it just then
+    w.fleet.desired.commands = {{"1", "stop", "echo"}, {"2", "restart", "echo"}};
+    u.RunOnce();
+    u.RunOnce();
+    CHECK(w.control.calls ==
+          (std::vector<std::string>{"disable echo", "restart echo"}));
+    const auto done = w.fleet.reports.back()["commands"];
+    CHECK_EQ(done.size(), std::size_t{2});
+    CHECK_EQ(done[0]["error"].get<std::string>(), std::string{});
+    CHECK_EQ(done[1]["error"].get<std::string>(), std::string{"it is disabled"});
+    // A stopped container isn't updated, and nothing is marked failed.
+    w.Assign("2", "v2 image");
+    u.RunOnce();
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"waiting"});
+    CHECK_EQ(Read(w.image), std::string{"v1 image"});
+    w.fleet.desired.commands = {{"3", "start", "echo"}};
+    u.RunOnce();
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"updated"});
+
+    w.control.calls.clear();
+    w.fleet.desired.commands = {{"4", "reboot", ""}};
+    u.RunOnce();
+    CHECK(w.fleet.reports.back()["commands"][0]["id"] == "4");  // told first
+    Updater after{w.config, w.fleet, w.control, NoSleep};
+    after.RunOnce();
+    CHECK(w.control.calls == (std::vector<std::string>{"reboot"}));
+    CHECK(w.fleet.reports.back()["commands"][0]["id"] == "4");
+    w.fleet.desired.commands.clear();
+    after.RunOnce();
+    CHECK(!w.fleet.reports.back().contains("commands"));
+
+    w.control.shutdown_error = "too old";
+    w.fleet.desired.commands = {{"5", "poweroff", ""}, {"6", "reboot", ""}};
+    after.RunOnce();
+    CHECK_EQ(w.control.calls.back(), std::string{"poweroff"});
+    CHECK(w.fleet.reports.back()["commands"][0]["error"] == "too old");
+  }
+  {  // cut off in the middle of a command: said so, not done again
+    World w;
+    w.fleet.desired.commands = {{"1", "stop", "echo"}};
+    w.control.on_call = [](std::string_view c) {
+      if (c == "disable") throw 1;
+    };
+    try {
+      Updater u{w.config, w.fleet, w.control, NoSleep};
+      u.RunOnce();
+    } catch (int) {}
+    w.control.on_call = nullptr;
+    Updater again{w.config, w.fleet, w.control, NoSleep};
+    again.RunOnce();
+    CHECK(w.control.calls.empty());
+    CHECK(w.fleet.reports.back()["commands"][0]["error"]
+              .get<std::string>()
+              .contains("interrupted"));
+  }
+  {  // refused on the device too, whatever the server says
+    World w;
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.fleet.desired.commands = {{"1", "stop", "aember-auth"},
+                                {"2", "stop", "nope"},
+                                {"3", "explode", "echo"}};
+    u.RunOnce();
+    CHECK(w.control.calls.empty());
+    for (const auto& c : w.fleet.reports.back()["commands"])
+      CHECK(!c["error"].get<std::string>().empty());
+  }
   for (const char* bad : {"", "../x", "a/b", ".x", "Up", "x.prev", "packages"})
     CHECK(!ValidContainerName(bad));
   CHECK(ValidContainerName("aember-clock"));

@@ -15,6 +15,9 @@
     aember-fleet assign CONTAINER VERSION (--group G | --device ID)
     aember-fleet unassign CONTAINER (--group G | --device ID)
     aember-fleet remove CONTAINER (--group G | --device ID)
+    aember-fleet command DEVICE reboot|poweroff
+    aember-fleet command DEVICE start|stop|restart CONTAINER
+    aember-fleet commands               the last ones and how they went
 
 Admin commands talk to --server (default https://localhost:8443) with the
 session of `login` (~/.config/aember-fleet/session.json), else the admin
@@ -312,6 +315,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--arch", required=True)
     p.add_argument("--release-key", type=Path, required=True)
     sub.add_parser("artifacts")
+    sub.add_parser("commands")
+    p = sub.add_parser("command")
+    p.add_argument("device")
+    p.add_argument("action", choices=("reboot", "poweroff", "start", "stop", "restart"))
+    p.add_argument("container", nargs="?", default="")
     for name in ("assign", "unassign", "remove"):
         p = sub.add_parser(name)
         p.add_argument("container")
@@ -408,6 +416,11 @@ def main(argv: list[str] | None = None) -> int:
         out = upload(admin, a.image, a.container, a.version, a.arch, a.release_key)
     elif a.cmd == "artifacts":
         out = admin.call("GET", "/api/v1/admin/artifacts")
+    elif a.cmd == "commands":
+        out = admin.call("GET", "/api/v1/admin/commands")
+    elif a.cmd == "command":
+        body = {"device": a.device, "action": a.action, "container": a.container}
+        out = admin.call("POST", "/api/v1/admin/command", body)
     else:
         body = {"container": a.container, "group": a.group, "device": a.device}
         if a.cmd == "assign":

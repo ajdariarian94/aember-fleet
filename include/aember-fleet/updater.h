@@ -47,6 +47,14 @@ struct DesiredContainer {
   std::string signature;
 };
 
+/// One request of an admin: "reboot" or "poweroff" the device, or "start",
+/// "stop" (for good, until a start) or "restart" @p container.
+struct Command {
+  std::string id;
+  std::string action;
+  std::string container;
+};
+
 /// The name a system image (aember's A/B update, .aember-os) is released
 /// and assigned under, like a container.
 inline constexpr std::string_view kSystemName = "aember-os";
@@ -58,6 +66,8 @@ struct Desired {
   std::optional<DesiredContainer> system;
   /// Added containers that must go.
   std::vector<std::string> remove;
+  /// What an admin asked for, oldest first; each is done once.
+  std::vector<Command> commands;
 };
 
 /// aember's rule for package names (its utils/package ValidName): the name
@@ -99,6 +109,13 @@ class ContainerControl {
   virtual std::expected<void, std::string> Add(const std::string& name) = 0;
   /// Stop and delete an added container, or what an interrupted Add left.
   virtual std::expected<void, std::string> Remove(const std::string& name) = 0;
+  /// Stop it and keep it stopped, also after a reboot (state "disabled"), or
+  /// start it again.
+  virtual std::expected<void, std::string> SetDisabled(const std::string& name,
+                                                       bool disabled) = 0;
+  virtual std::expected<void, std::string> Restart(const std::string& name) = 0;
+  /// Reboot or power off the device.
+  virtual std::expected<void, std::string> Shutdown(bool power_off) = 0;
 };
 
 /// aember-updated (its control socket on a device): the A/B system update
@@ -201,6 +218,11 @@ class Updater {
   /// False if an interrupted install couldn't be undone yet.
   bool Recover();
   void RemoveContainer(const std::string& name);
+  /// Do the commands not done yet. Each id is on disk before its command
+  /// runs: a power loss or a reboot never makes it run twice. Returns the
+  /// device's shutdown to do after the report ("", "reboot", "poweroff").
+  std::string RunCommands(const std::vector<Command>& commands);
+  std::expected<void, std::string> RunCommand(const Command& command);
   void Update(const DesiredContainer& want);
   std::expected<void, std::string> Install(const DesiredContainer& want,
                                            const Manifest& m, Entry& e);
@@ -229,6 +251,8 @@ class Updater {
   std::set<std::string> board_;  ///< the image's (/etc/aember/containers.json)
   std::set<std::string> added_;  ///< added since (containerd's own list)
   std::map<std::string, Entry> entries_;
+  /// Commands started, id -> error ("" = done), while the server lists them.
+  std::map<std::string, std::string> commands_;
   bool recovered_ = false;
   bool counted_ = false;  ///< interruptions count once per agent start
   SystemControl* system_ = nullptr;

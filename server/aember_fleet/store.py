@@ -62,6 +62,20 @@ CREATE TABLE IF NOT EXISTS assignments (
     version TEXT NOT NULL,
     PRIMARY KEY (target_kind, target, container)
 );
+-- What admins asked devices to do, and how it went: also the log (who, what,
+-- when). finished is NULL until the device answered.
+CREATE TABLE IF NOT EXISTS commands (
+    id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    container TEXT NOT NULL,
+    created REAL NOT NULL,
+    created_by TEXT NOT NULL,
+    expires REAL NOT NULL,
+    finished REAL,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS commands_device ON commands (device_id, created);
 """
 
 
@@ -354,6 +368,54 @@ class Store:
             ):
                 want[row["container"]] = row["version"]
         return want
+
+    # --- commands ---------------------------------------------------------
+
+    def add_command(
+        self, device_id: str, action: str, container: str, by: str, ttl: float
+    ) -> str:
+        """The new command's id, or the id of the same one still waiting."""
+        now = time.time()
+        with self._lock:
+            row = self._db.execute(
+                "SELECT id FROM commands WHERE device_id = ? AND action = ?"
+                " AND container = ? AND finished IS NULL AND expires > ?",
+                (device_id, action, container, now),
+            ).fetchone()
+            if row is not None:
+                return row["id"]
+            command_id = uuid.uuid4().hex[:16]
+            self._db.execute(
+                "INSERT INTO commands (id, device_id, action, container, created,"
+                " created_by, expires) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (command_id, device_id, action, container, now, by, now + ttl),
+            )
+            self._db.commit()
+            return command_id
+
+    def waiting_commands(self, device_id: str) -> list[sqlite3.Row]:
+        return self._q(
+            "SELECT * FROM commands WHERE device_id = ? AND finished IS NULL"
+            " AND expires > ? ORDER BY created, rowid",
+            (device_id, time.time()),
+        )
+
+    def finish_command(self, command_id: str, device_id: str, error: str) -> None:
+        """The device's word on its own command. A later error counts too (a
+        reboot is reported before it is tried)."""
+        self._q(
+            "UPDATE commands SET finished = ?, error = ? WHERE id = ?"
+            " AND device_id = ? AND (finished IS NULL OR (error = '' AND ? != ''))",
+            (time.time(), error, command_id, device_id, error),
+        )
+
+    def commands(self, limit: int, device_id: str | None = None) -> list[sqlite3.Row]:
+        """The newest first."""
+        return self._q(
+            "SELECT * FROM commands WHERE ? IS NULL OR device_id = ?"
+            " ORDER BY created DESC, rowid DESC LIMIT ?",
+            (device_id, device_id, limit),
+        )
 
     def assignments(self) -> list[sqlite3.Row]:
         return self._q("SELECT * FROM assignments ORDER BY target_kind, target")

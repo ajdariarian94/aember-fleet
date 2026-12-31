@@ -200,14 +200,34 @@ std::expected<void, std::string> ControlSocket::Rollback(
   return Do("rollback", name);
 }
 
-std::expected<void, std::string> ControlSocket::Add(const std::string& name) {
-  auto r = Do("add", name);
+namespace {
+
+std::expected<void, std::string> OrTooOld(std::expected<void, std::string> r) {
   if (!r && r.error().contains("unknown op")) {
     return std::unexpected(
-        "this device's aember is too old to add containers: it needs a new "
-        "image");
+        "this device's aember is too old for this: it needs a new image");
   }
   return r;
+}
+
+}  // namespace
+
+std::expected<void, std::string> ControlSocket::Add(const std::string& name) {
+  return OrTooOld(Do("add", name));
+}
+
+std::expected<void, std::string> ControlSocket::SetDisabled(
+    const std::string& name, bool disabled) {
+  return OrTooOld(Do(disabled ? "disable" : "enable", name));
+}
+
+std::expected<void, std::string> ControlSocket::Restart(
+    const std::string& name) {
+  return Do("restart", name);
+}
+
+std::expected<void, std::string> ControlSocket::Shutdown(bool power_off) {
+  return OrTooOld(Do(power_off ? "poweroff" : "reboot", ""));
 }
 
 std::expected<void, std::string> ControlSocket::Remove(

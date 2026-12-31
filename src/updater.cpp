@@ -110,6 +110,13 @@ std::expected<Desired, std::string> ParseDesired(const nlohmann::json& j) {
     if (const auto it = j.find("remove"); it != j.end()) {
       d.remove = it->get<std::vector<std::string>>();
     }
+    if (const auto it = j.find("commands"); it != j.end()) {
+      for (const auto& c : *it) {
+        d.commands.push_back({c.at("id").get<std::string>(),
+                              c.at("action").get<std::string>(),
+                              c.value("container", "")});
+      }
+    }
   } catch (const nlohmann::json::exception& e) {
     return std::unexpected(std::format("desired state: {}", e.what()));
   }
@@ -167,6 +174,58 @@ void Updater::LoadState() {
     }
     entries_[name] = entry;
   }
+  if (j.contains("commands") && j["commands"].is_object()) {
+    for (const auto& [id, error] : j["commands"].items()) {
+      commands_[id] = error.is_string() ? error.get<std::string>() : "";
+    }
+  }
+}
+
+std::string Updater::RunCommands(const std::vector<Command>& commands) {
+  // The server lists a command until it has our report about it.
+  std::erase_if(commands_, [&](const auto& done) {
+    return std::ranges::none_of(
+        commands, [&](const Command& c) { return c.id == done.first; });
+  });
+  std::string shutdown;
+  for (const auto& c : commands) {
+    if (commands_.contains(c.id)) continue;
+    commands_[c.id] = "interrupted: the device stopped while doing it";
+    SaveState();
+    std::cerr << "aember-fleet-agent: command " << c.action << " "
+              << c.container << '\n';
+    if (c.action == "reboot" || c.action == "poweroff") {
+      if (shutdown != "poweroff") shutdown = c.action;
+      commands_[c.id].clear();
+    } else {
+      const auto r = RunCommand(c);
+      commands_[c.id] = r ? std::string{} : r.error();
+    }
+    SaveState();
+  }
+  return shutdown;
+}
+
+std::expected<void, std::string> Updater::RunCommand(const Command& c) {
+  if (c.action != "start" && c.action != "stop" && c.action != "restart") {
+    return std::unexpected("this device's agent doesn't know '" + c.action +
+                           "'");
+  }
+  if (c.container == "aember-auth" || c.container == "aember-fleet-agent") {
+    return std::unexpected("the device would be lost to the fleet");
+  }
+  if (!board_.contains(c.container) && !added_.contains(c.container)) {
+    return std::unexpected("no such container on this device");
+  }
+  std::expected<void, std::string> r;
+  for (int i = 0; i < 10; ++i) {  // containerd may be starting it just now
+    if (i > 0 && !sleep_(std::chrono::seconds{1})) break;
+    r = c.action == "restart"
+            ? control_.Restart(c.container)
+            : control_.SetDisabled(c.container, c.action == "stop");
+    if (r || r.error().find("starting") == std::string::npos) break;
+  }
+  return r;
 }
 
 nlohmann::json RunningServices(const nlohmann::json& status) {
@@ -212,6 +271,7 @@ void Updater::SaveState() const {
     if (e.adding) c["adding"] = true;
     if (!e.interrupted.empty()) c["interrupted"] = e.interrupted;
   }
+  if (!commands_.empty()) j["commands"] = commands_;
   std::error_code ec;
   fs::create_directories(fs::path{config_.state_file}.parent_path(), ec);
   const std::string tmp = config_.state_file + ".tmp";
@@ -321,6 +381,9 @@ nlohmann::json Updater::Status() const {
   nlohmann::json out{{"containers", std::move(list)}};
   if (!system_status_.is_null()) out["system"] = system_status_;
   if (!services_.is_null()) out["services"] = services_;
+  for (const auto& [id, error] : commands_) {
+    out["commands"].push_back({{"id", id}, {"error", error}});
+  }
   return out;
 }
 
@@ -348,6 +411,8 @@ int Updater::RunOnce() {
     std::cerr << "aember-fleet-agent: " << desired.error() << '\n';
     return 15;  // aember-auth may still be enrolling: ask again soon
   }
+  // First: an update may take minutes.
+  const std::string shutdown = RunCommands(desired->commands);
   for (const auto& name : desired->remove) RemoveContainer(name);
   for (const auto& want : desired->containers) Update(want);
   bool reboot = false;
@@ -367,7 +432,18 @@ int Updater::RunOnce() {
   if (auto r = fleet_.Report(Status()); !r) {
     std::cerr << "aember-fleet-agent: report: " << r.error() << '\n';
   }
-  if (reboot) {
+  if (!shutdown.empty()) {
+    std::cerr << "aember-fleet-agent: " << shutdown << '\n';
+    if (auto r = control_.Shutdown(shutdown == "poweroff"); !r) {
+      std::cerr << "aember-fleet-agent: " << shutdown << ": " << r.error()
+                << '\n';
+      for (const auto& c : desired->commands) {
+        if (c.action == shutdown) commands_[c.id] = r.error();
+      }
+      SaveState();
+      std::ignore = fleet_.Report(Status());
+    }
+  } else if (reboot) {
     std::cerr << "aember-fleet-agent: rebooting into the new system\n";
     if (auto r = system_->Reboot(); !r) {
       std::cerr << "aember-fleet-agent: reboot: " << r.error() << '\n';
@@ -392,6 +468,13 @@ void Updater::Update(const DesiredContainer& want) {
   }
   if (e.version == want.version) {
     e.state = "current";
+    return;
+  }
+  if (const auto state = adding ? std::string{}
+                                : control_.State(want.name).value_or("");
+      state == "disabled") {
+    // Whether the new version stays up only shows while it runs.
+    fail("waiting", "it is stopped: start it to update it");
     return;
   }
   if (e.failed.contains(want.version)) {

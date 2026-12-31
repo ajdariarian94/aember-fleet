@@ -365,6 +365,88 @@ def test_a_container_is_removed_from_a_device(fleet, tmp_path):
     assert r.status_code in (401, 403)
 
 
+def test_commands_run_once_and_are_logged(fleet, monkeypatch):
+    client, admin, _, _ = fleet
+    a, b = Device(client), Device(client)
+    a.enroll(join_token(client, admin), name="a")
+    b.enroll(join_token(client, admin), name="b")
+    ha, hb = a.login(), b.login()
+
+    def ask(device, action, container="", headers=admin):
+        return client.post(
+            "/api/v1/admin/command",
+            json={"device": device, "action": action, "container": container},
+            headers=headers,
+        )
+
+    def listed(h):
+        d = client.get("/api/v1/device/desired", headers=h).json()
+        return [(c["action"], c["container"]) for c in d["commands"]]
+
+    def log():
+        r = client.get("/api/v1/admin/commands", headers=admin).json()
+        return [(c["action"], c["state"], c["error"]) for c in r["commands"]]
+
+    stop = ask(a.id, "stop", "web").json()["id"]
+    assert ask(a.id, "stop", "web").json()["id"] == stop  # clicked twice
+    reboot = ask(a.id, "reboot").json()["id"]
+    assert listed(ha) == [("stop", "web"), ("reboot", "")]
+    assert listed(hb) == []
+
+    def report(h, *results):
+        body = {"containers": [], "commands": list(results)}
+        r = client.post("/api/v1/device/status", json=body, headers=h)
+        assert r.status_code == 200
+
+    # Another device can't answer for it.
+    report(hb, {"id": stop, "error": ""})
+    assert len(listed(ha)) == 2
+    report(ha, {"id": stop, "error": "it is starting"}, {"id": reboot, "error": ""})
+    assert listed(ha) == []
+    assert log() == [("reboot", "done", ""), ("stop", "failed", "it is starting")]
+    # The reboot didn't work after all.
+    report(ha, {"id": reboot, "error": "too old"})
+    assert log()[0] == ("reboot", "failed", "too old")
+    view = client.get("/api/v1/admin/devices", headers=admin).json()["devices"]
+    assert view[0]["commands"][0]["created_by"] == "admin-token"
+    assert view[1]["commands"] == [] and "commands" not in view[0]["status"]
+
+    # Not fetched in time: void.
+    monkeypatch.setattr("aember_fleet.app.COMMAND_TTL", -1)
+    assert ask(a.id, "poweroff").status_code == 200
+    assert listed(ha) == [] and log()[0] == ("poweroff", "expired", "")
+
+    for bad in (("explode", ""), ("reboot", "web"), ("stop", "")):
+        assert ask(a.id, *bad).status_code == 422
+    for name in ("aember-auth", "aember-fleet-agent"):
+        assert ask(a.id, "stop", name).status_code == 422
+    assert ask("nope", "reboot").status_code == 404
+    assert ask(a.id, "reboot", headers=ha).status_code in (401, 403)
+
+
+def test_assign_to_several_devices(fleet, tmp_path):
+    client, admin, key, _ = fleet
+    ds = [Device(client) for _ in range(3)]
+    for d in ds:
+        d.enroll(join_token(client, admin), name="d")
+    upload(client, admin, key, tmp_path, "echo", "1")
+
+    def assign(**target):
+        body = {"container": "echo", "version": "1", **target}
+        return client.post("/api/v1/admin/assign", json=body, headers=admin).status_code
+
+    def wanted():
+        view = client.get("/api/v1/admin/devices", headers=admin).json()["devices"]
+        return [d["desired"] for d in view]
+
+    assert assign(devices=[ds[0].id, "nope"]) == 404
+    assert assign(devices=[]) == 422
+    assert assign(devices=[ds[0].id], group="lab") == 422
+    assert wanted() == [{}, {}, {}]  # none of those did anything
+    assert assign(devices=[ds[0].id, ds[2].id]) == 200
+    assert wanted() == [{"echo": "1"}, {}, {"echo": "1"}]
+
+
 def test_admin_needs_the_admin_token(fleet):
     client, _, _, _ = fleet
     for method, path in (

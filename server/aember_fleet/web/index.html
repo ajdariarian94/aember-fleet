@@ -31,6 +31,13 @@
     </section>
 
     <section id="app-view" hidden>
+      <nav id="tabs">
+        <button type="button" data-tab="devices">Devices</button>
+        <button type="button" data-tab="rollout">Rollout</button>
+        <button type="button" data-tab="activity">Activity</button>
+        <button type="button" data-tab="users" class="admin-only">Users</button>
+      </nav>
+
       <form id="password" class="card narrow" hidden>
         <h2>Change password</h2>
         <p id="must-change" class="hint" hidden>Choose your own password before you go on (at least 8 characters).</p>
@@ -42,7 +49,7 @@
         </div>
       </form>
 
-      <form id="claim" class="card admin-only">
+      <form id="claim" class="card admin-only" data-view="devices">
         <h2>Claim a device</h2>
         <p class="hint">A new device shows its claim code (on aember-clock: Settings → Fleet). One without a screen: Claim it in the list below.</p>
         <div class="row">
@@ -52,7 +59,7 @@
         </div>
       </form>
 
-      <div class="card">
+      <div class="card" data-view="devices">
         <div class="row spread">
           <h2>Devices</h2>
           <button id="refresh">Refresh</button>
@@ -64,7 +71,7 @@
         <p id="no-devices" class="hint" hidden>No devices yet: flash one with this server in its auth.json and switch it on.</p>
       </div>
 
-      <form id="upload" class="card admin-only">
+      <form id="upload" class="card admin-only" data-view="rollout">
         <h2>Upload a release</h2>
         <p class="hint">The <code>.aember-release</code> file that <code>aember sign --version … --release-key …</code> writes in the container's repository. The signing key stays on your machine, never on this server.</p>
         <div class="row">
@@ -73,22 +80,47 @@
         </div>
       </form>
 
-      <form id="assign" class="card admin-only">
+      <form id="rollout" class="card" data-view="rollout">
         <h2>Roll out a release</h2>
-        <p class="hint">To every device of a group (one without the container installs it), or to one device (by its id). One container on one device: Details above. Unassign leaves on the devices what is there.</p>
+        <p class="hint">Pick a release, then a whole group or single devices. A device without the container installs it. A version that doesn't stay up is undone by the device itself.</p>
         <div class="row">
-          <label>Release <select name="release" required></select></label>
-          <label>To <select name="kind"><option value="group">group</option><option value="device">device</option></select></label>
-          <label>Name <input name="target" value="default" required></label>
-          <button type="submit" class="primary">Assign</button>
+          <label>Release <select name="release"></select></label>
+          <label>Show <select name="group"></select></label>
+          <button type="button" id="to-group" class="primary admin-only">Roll out to the group</button>
+          <button type="button" id="to-ticked" class="primary admin-only">Roll out to ticked devices</button>
         </div>
+        <table>
+          <thead><tr><th><input type="checkbox" id="tick-all" aria-label="Tick all devices shown"></th><th>Device</th><th>Group</th><th>Arch</th><th>Runs</th><th>Progress</th><th></th></tr></thead>
+          <tbody id="rollout-devices"></tbody>
+        </table>
+        <p id="no-rollout" class="hint" hidden>No claimed devices here.</p>
+        <div class="row admin-only move">
+          <label>Move ticked devices to group <input name="target" list="groups" autocomplete="off"></label>
+          <datalist id="groups"></datalist>
+          <button type="button" id="move">Move</button>
+        </div>
+      </form>
+
+      <div class="card" data-view="rollout">
+        <h2>Assigned versions</h2>
+        <p class="hint">What groups and devices should run. A device's own entry counts more than its group's. Unassign leaves on the devices what is there.</p>
         <table>
           <thead><tr><th>Target</th><th>Container</th><th>Version</th><th></th></tr></thead>
           <tbody id="assignments"></tbody>
         </table>
-      </form>
+      </div>
 
-      <div id="users-card" class="card admin-only">
+      <div class="card" data-view="activity">
+        <h2>Activity</h2>
+        <p class="hint">Restarts, stops and starts asked for here: who, what, when, and what the device answered. A device fetches them at its next check-in (about a minute); one that is away for 15 minutes never does them.</p>
+        <table>
+          <thead><tr><th>When</th><th>Who</th><th>Device</th><th>What</th><th>Result</th></tr></thead>
+          <tbody id="commands"></tbody>
+        </table>
+        <p id="no-commands" class="hint" hidden>Nothing yet.</p>
+      </div>
+
+      <div id="users-card" class="card admin-only" data-view="users">
         <h2>Users</h2>
         <p class="hint">Admins change things; viewers only look. A new user, or one whose password you reset, picks their own password at the next login.</p>
         <table>

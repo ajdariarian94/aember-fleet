@@ -63,3 +63,10 @@ button.small { padding: 0.2rem 0.7rem; }
 button:disabled { opacity: 0.5; cursor: default; }
 .install { display: flex; gap: 0.4rem; align-items: center; margin-top: 0.7rem; }
 .install select { padding: 0.2rem 0.4rem; }
+#tabs { display: flex; gap: 0.3rem; margin-bottom: 1rem; border-bottom: 1px solid var(--line); }
+#tabs button { background: none; color: var(--dim); border-radius: 0; border-bottom: 2px solid transparent; }
+#tabs button[aria-current="true"] { color: var(--text); border-bottom-color: var(--accent); }
+input[type="checkbox"] { min-width: 0; }
+.dim { color: var(--dim); font-size: 0.85rem; }
+.move { margin-top: 0.9rem; }
+[hidden] { display: none !important; }

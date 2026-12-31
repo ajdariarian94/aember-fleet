@@ -533,7 +533,7 @@ def fleet_install(system: System) -> None:
         )
 
         def containers(vm: Vm) -> dict[str, str]:
-            status = json.loads(vm.sh("cat /var/log/aember-status.json"))
+            status = vm.status()
             return {
                 s["name"]: s["state"]
                 for s in status["services"]
@@ -621,6 +621,61 @@ def fleet_install(system: System) -> None:
             log = vm.sh(f"cat {AGENT_LOG}")
             if "3 didn't stay up: removing it again" not in log:
                 raise vm.fail(f"no removal in the agent's log:\n{log}")
+
+
+@scenario(
+    "fleet-control",
+    "aember-stats is stopped and the device restarted from the fleet: it stays "
+    "stopped until it is started again; then the device is turned off",
+)
+def fleet_control(system: System) -> None:
+    with FleetServer(system.input("server-image")) as server:
+        image = device_image(system, server, system.name)
+
+        def command(*args: str) -> None:
+            server.admin("command", server.devices()[0]["id"], *args)
+
+        def last() -> tuple[str, str]:
+            c = server.devices()[0]["commands"][0]
+            return c["action"], c["state"]
+
+        def stats(vm: Vm) -> str | None:
+            return vm.states().get(APP)
+
+        def until(vm: Vm, check, what: str, timeout: int = 90) -> None:
+            try:
+                vm.wait_until(check, timeout, what)
+            except AssertionError as e:
+                raise AssertionError(f"{e}\n{diagnostics(server, vm)}") from None
+
+        with system.boot(rootfs=image, snapshot=False) as vm:
+            vm.wait_ready(UP_TIMEOUT)
+            vm.open_shell()
+            wait_enrolled(server, vm)
+            until(vm, lambda: stats(vm) == "running", "aember-stats runs")
+            command("restart", APP)
+            until(vm, lambda: last() == ("restart", "done"), "restarted")
+            command("stop", APP)
+            until(vm, lambda: last() == ("stop", "done"), "stopped")
+            until(vm, lambda: stats(vm) == "disabled", "it is disabled", 20)
+            command("reboot")
+            if (code := vm.wait_exit(120)) != 0:  # QEMU runs with -no-reboot
+                raise vm.fail(f"QEMU exited {code}")
+        if last() != ("reboot", "done"):
+            raise AssertionError(f"the server wasn't told: {last()}")
+
+        with system.boot(rootfs=image, snapshot=False) as vm:
+            vm.wait_ready(UP_TIMEOUT)
+            vm.open_shell()
+            until(vm, lambda: stats(vm) == "disabled", "still disabled")
+            command("start", APP)
+            until(vm, lambda: last() == ("start", "done"), "started")
+            until(vm, lambda: stats(vm) == "running", "aember-stats runs again", 30)
+            command("poweroff")
+            if (code := vm.wait_exit(120)) != 0:
+                raise vm.fail(f"QEMU exited {code}")
+        if last() != ("poweroff", "done"):
+            raise AssertionError(f"the server wasn't told: {last()}")
 
 
 # The name the system (aember's A/B update, an .aember-os image) is released

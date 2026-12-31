@@ -20,6 +20,10 @@ Container updates for aember fleets (README.md). Two parts:
   the real ones (aember-auth's socket, aember-containerd's control socket);
   the tests use fakes. `fuzz/`: libFuzzer targets for the agent.
 
+`tools/dev-server.sh` runs a local server. It never boots a device or builds
+an app: aember builds and boots the OS (its `tools/fleet-device.sh` reads
+`build/dev-server/overlay/`), app repositories make releases.
+
 ## People (server)
 
 Users are `admin` or `viewer` (store `users`: role, must_change,

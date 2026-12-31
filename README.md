@@ -75,6 +75,20 @@ aember-fleet assign aember-stats 2 --group lab      # or --device <id>
 aember-fleet devices
 ```
 
+### On your own machine
+
+`tools/dev-server.sh up` starts a server on <https://localhost:8443> (only
+Docker needed) and writes what a device and an app's release need to
+`build/dev-server/`. The rest happens in the other repositories:
+
+```bash
+tools/dev-server.sh up                     # here
+../aember/tools/fleet-device.sh            # aember: an OS without apps, in QEMU
+# an app's repository: build and sign it, then upload the file on the page
+source ../aember-fleet/build/dev-server/keys.env
+aember-cli/run.py all && aember-cli/run.py sign --version 0.2.0
+```
+
 ## On a device
 
 Install aember-auth and the agent into the board's overlay

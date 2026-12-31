@@ -53,6 +53,16 @@ int main() {
   AuthSocketFleet fleet{"x64-poky-linux", auth};
   ControlSocket containerd{control};
 
+  {  // an aember from before these requests
+    OneShot s{
+        control, SOCK_SEQPACKET, R"({"ok":false,"error":"unknown op 'x'"})"};
+    const auto r = containerd.SetDisabled("web", true);
+    CHECK(!r.has_value() && r.error().contains("too old"));
+  }
+  {
+    OneShot s{control, SOCK_SEQPACKET, R"({"ok":true})"};
+    CHECK(containerd.Shutdown(false).has_value());
+  }
   {
     OneShot s{
         auth, SOCK_STREAM, "{\"ok\":true,\"status\":200}\n{\"containers\":[]}"};

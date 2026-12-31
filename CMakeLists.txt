@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(aember-fleet-agent VERSION 0.1.1 LANGUAGES C CXX)
+project(aember-fleet-agent VERSION 0.2.0 LANGUAGES C CXX)
 
 # The device agent (the server is Python, in server/). Cross builds: the
 # aember-resources SDK's toolchain; the unit tests build with the x64 SDK

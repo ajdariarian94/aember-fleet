@@ -102,6 +102,17 @@ is enough to start with. Good to know:
 - An added container doesn't wait for services (containers.json `services`):
   after a reboot it may start before the network is up.
 
+**Control.** Under Details an admin can restart or turn off the device, and
+start, stop or restart a container (`aember-fleet command <id> reboot`,
+`... stop aember-stats`). The device does it once, at its next check-in; one
+that is away for 15 minutes never does it. Activity (`aember-fleet commands`)
+shows who asked for what and how it went. A stopped container stays stopped
+after a reboot and isn't updated until it is started. A device that is off
+can only be switched on by hand. aember-auth and the agent can't be stopped.
+
+**Rollout** picks a release and a whole group or single devices, and shows how
+far each one is.
+
 ## Build and test
 
 ```bash

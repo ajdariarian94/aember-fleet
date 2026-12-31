@@ -54,6 +54,11 @@ customer's server (compose + Caddy, `new-customer.sh`); tests:
 - Removal: an assignment with version '' (`store.REMOVED`; a device's beats
   its group's), sent to the agent as `"remove": [names]`. The agent marks
   containers it can remove with `"added": true` in `services`.
+- Commands: `POST /api/v1/admin/command` stores one (table `commands`, also
+  the log), `desired` lists it as `"commands": [{id, action, container}]`
+  until the device reports `{id, error}` or COMMAND_TTL passed. The agent
+  saves an id before it acts, so a command never runs twice; reboot and
+  poweroff are reported first, done last. "stop" is containerd's `disable`.
 - aember-containerd's control socket (aember `services/containerd/
   include/.../control.h`).
 - aember-updated's control socket (aember `services/updated/include/.../

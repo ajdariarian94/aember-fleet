@@ -147,6 +147,28 @@ struct FakeControl final : ContainerControl {
     state[n] = Read(Image(n)).starts_with("crash") ? "failed" : "running";
     return {};
   }
+  std::expected<void, std::string> SetDisabled(const std::string& n,
+                                               bool disabled) override {
+    if (on_call) on_call("disable");
+    if (busy > 0) {
+      --busy;
+      return std::unexpected("it is starting");
+    }
+    calls.push_back((disabled ? "disable " : "enable ") + n);
+    state[n] = disabled ? "disabled" : "running";
+    return {};
+  }
+  std::expected<void, std::string> Restart(const std::string& n) override {
+    calls.push_back("restart " + n);
+    if (state[n] == "disabled") return std::unexpected("it is disabled");
+    return {};
+  }
+  std::string shutdown_error;
+  std::expected<void, std::string> Shutdown(bool power_off) override {
+    calls.emplace_back(power_off ? "poweroff" : "reboot");
+    if (!shutdown_error.empty()) return std::unexpected(shutdown_error);
+    return {};
+  }
   int busy = 0;  ///< so many removes are refused first
   std::expected<void, std::string> Remove(const std::string& n) override {
     if (on_call) on_call("remove");

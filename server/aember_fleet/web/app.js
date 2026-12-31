@@ -133,6 +133,13 @@ function updateControl(d, item) {
     || FIXED.has(item.name)) return td;
   const row = el("div", null, "update");
   td.append(row);
+  if (!CONNECTION.has(item.name)) {
+    if (item.state === "disabled") {
+      row.append(commandButton(d, "start", item.name));
+    } else {
+      row.append(commandButton(d, "restart", item.name), commandButton(d, "stop", item.name));
+    }
+  }
   if (item.added && !CONNECTION.has(item.name)) row.append(removeButton(d, item));
   const now = item.fleet && item.fleet.version;
   const failed = (item.fleet && item.fleet.failed_versions) || [];
@@ -168,6 +175,53 @@ function updateControl(d, item) {
   return td;
 }
 
+const WHAT = {
+  reboot: "Restart device", poweroff: "Turn off device",
+  start: "Start", stop: "Stop", restart: "Restart",
+};
+const NOTE = {
+  reboot: "Everything on it stops for a moment.",
+  poweroff: "Nobody can switch it on again from here: someone has to do it at the device.",
+  start: "",
+  stop: "It stays stopped, also after a restart of the device, until you start it here.",
+  restart: "",
+};
+
+// Asks the device to do something once, at its next check-in.
+function commandButton(d, action, container = "") {
+  const b = el("button", WHAT[action], container ? "link" : "small");
+  b.type = "button";
+  b.disabled = (d.commands || []).some((c) => c.state === "waiting"
+    && c.action === action && c.container === container);
+  b.addEventListener("click", () => {
+    const what = container ? `${WHAT[action]} ${container} on ${d.name}?`
+      : `${WHAT[action]} ${d.name}?`;
+    if (!window.confirm(`${what}\n\n${NOTE[action]}`.trim())) return;
+    act(() => api("POST", "/api/v1/admin/command", { device: d.id, action, container }),
+      `Asked ${d.name}: ${WHAT[action].toLowerCase()}${container ? ` ${container}` : ""}`);
+  });
+  return b;
+}
+
+function commandResult(c) {
+  if (c.state === "failed") return `failed: ${c.error}`;
+  if (c.state === "waiting") return "waiting for the device";
+  if (c.state === "expired") return "expired: the device was away";
+  return "done";
+}
+
+function deviceControl(d) {
+  if (!d.claimed) return null;
+  const row = el("div", null, "install");
+  if (isAdmin()) row.append(commandButton(d, "reboot"), commandButton(d, "poweroff"));
+  const last = (d.commands || [])[0];
+  if (last) {
+    row.append(el("span", `Last: ${WHAT[last.action].toLowerCase()} ${last.container}`.trim()
+      + `, ${ago(last.created)}: ${commandResult(last)}`, "dim"));
+  }
+  return row.childElementCount ? row : null;
+}
+
 function removeButton(d, item) {
   const b = el("button", "Remove", "link");
   b.type = "button";
@@ -191,7 +245,7 @@ function installRow(d, items) {
     && a.container !== "aember-os" && !CONNECTION.has(a.container)).reverse();
   const row = el("div", null, "install");
   if (!fit.length) {
-    row.append(el("p", "To install another container, upload its signed release below.", "hint"));
+    row.append(el("p", "To install another container, upload its signed release under Rollout.", "hint"));
     return row;
   }
   const key = `${d.id} +install`;
@@ -269,6 +323,8 @@ function detailsRow(d) {
   td.append(table);
   const install = installRow(d, items);
   if (install) td.append(install);
+  const control = deviceControl(d);
+  if (control) td.append(control);
   return tr;
 }
 
@@ -322,21 +378,161 @@ function renderDevices(devices) {
   $("no-devices").hidden = devices.length > 0;
 }
 
-function renderReleases(artifacts) {
-  const select = document.querySelector("#assign select[name=release]");
+// --- the Rollout page -------------------------------------------------------
+
+let fleet = { devices: [], assignments: [] };  // the last refresh
+const ticked = new Set();  // device ids
+const rollout = $("rollout");
+
+function options(select, entries) {
   const keep = select.value;
-  select.replaceChildren();
-  const seen = new Set();
-  for (const a of artifacts) {
-    const key = `${a.container}\u0000${a.version}`;
-    if (seen.has(key)) continue;  // one entry per version (all arches)
-    seen.add(key);
-    const o = el("option", `${a.container} ${a.version}`);
-    o.value = key;
-    select.append(o);
+  select.replaceChildren(...entries.map(([value, text]) => {
+    const o = el("option", text);
+    o.value = value;
+    return o;
+  }));
+  if (entries.some(([value]) => value === keep)) select.value = keep;
+}
+
+function picked() {
+  const [container, version] = rollout.release.value.split("\u0000");
+  return { container, version };
+}
+
+function shown() {
+  const group = rollout.group.value;
+  return fleet.devices.filter((d) => d.claimed && (!group || d.group === group));
+}
+
+// How far this device is with the picked release.
+function progress(d, container, version) {
+  const item = inventory(d.status, d.desired).find((i) => i.name === container);
+  const f = item && item.fleet;
+  if (f && f.version === version) {
+    return item.state === "disabled" ? ["installed, but stopped", "warn"] : ["runs it", "good"];
   }
-  if (!seen.size) select.append(el("option", "none uploaded yet"));
-  if (seen.has(keep)) select.value = keep;
+  if (!releases.some((a) => a.container === container && a.version === version && a.arch === d.arch)) {
+    return [`no build for ${d.arch}`, "warn"];
+  }
+  if (f && (f.failed_versions || []).includes(version)) {
+    return [f.version ? `failed, went back to ${f.version}` : "failed, undone", "bad"];
+  }
+  if ((d.desired || {})[container] !== version) return ["not asked for", ""];
+  if (f && f.error && (f.state === "error" || f.state === "waiting")) return [f.error, "warn"];
+  return ["waiting for the device", "warn"];
+}
+
+function renderRollout() {
+  const seen = new Set(releases.map((a) => `${a.container}\u0000${a.version}`));
+  options(rollout.release, seen.size
+    ? [...seen].reverse().map((k) => [k, k.replace("\u0000", " ")]) : [["", "none uploaded yet"]]);
+  const groups = [...new Set(fleet.devices.filter((d) => d.claimed).map((d) => d.group))].sort();
+  options(rollout.group, [["", "all devices"], ...groups.map((g) => [g, `group ${g}`])]);
+  $("groups").replaceChildren(...groups.map((g) => { const o = el("option"); o.value = g; return o; }));
+
+  const { container, version } = picked();
+  const devices = shown();
+  for (const id of ticked) if (!devices.some((d) => d.id === id)) ticked.delete(id);
+  const body = $("rollout-devices");
+  body.replaceChildren();
+  for (const d of devices) {
+    const tick = el("input");
+    tick.type = "checkbox";
+    tick.checked = ticked.has(d.id);
+    tick.disabled = !isAdmin();
+    tick.setAttribute("aria-label", `Tick ${d.name}`);
+    tick.addEventListener("change", () => {
+      if (tick.checked) ticked.add(d.id); else ticked.delete(d.id);
+      renderRollout();
+    });
+    const first = el("td");
+    first.append(tick);
+    const tr = el("tr");
+    tr.append(first, el("td", d.name), el("td", d.group), el("td", d.arch));
+    const item = container && inventory(d.status, d.desired).find((i) => i.name === container);
+    const [text, cls] = version ? progress(d, container, version) : ["—", ""];
+    const how = el("td");
+    how.append(cls ? el("span", text, `badge ${cls}`) : text);
+    tr.append(el("td", item && (item.state || item.fleet) ? versionText(item) : "—"), how);
+    const last = el("td");
+    const own = (kind, target) => fleet.assignments.some(
+      (a) => a.kind === kind && a.target === target && a.container === container);
+    if (version && own("device", d.id) && own("group", d.group)) {
+      last.append(el("span", "own version ", "dim"));
+      if (isAdmin()) {
+        const b = el("button", "Follow the group", "link");
+        b.type = "button";
+        b.addEventListener("click", () => act(
+          () => api("POST", "/api/v1/admin/unassign", { container, device: d.id }),
+          `${d.name} follows its group's ${container} again`));
+        last.append(b);
+      }
+    }
+    tr.append(last);
+    body.append(tr);
+  }
+  $("no-rollout").hidden = devices.length > 0;
+  $("tick-all").checked = devices.length > 0 && devices.every((d) => ticked.has(d.id));
+  $("tick-all").disabled = !isAdmin();
+  const group = rollout.group.value;
+  $("to-group").disabled = !version || !group;
+  $("to-group").textContent = group ? `Roll out to group ${group}` : "Roll out to the group";
+  $("to-ticked").disabled = !version || !ticked.size;
+  $("to-ticked").textContent = `Roll out to ${ticked.size} ticked`;
+  $("move").disabled = !ticked.size;
+}
+
+rollout.addEventListener("submit", (ev) => ev.preventDefault());
+rollout.release.addEventListener("change", renderRollout);
+rollout.group.addEventListener("change", renderRollout);
+$("tick-all").addEventListener("change", (ev) => {
+  for (const d of shown()) if (ev.target.checked) ticked.add(d.id); else ticked.delete(d.id);
+  renderRollout();
+});
+$("to-group").addEventListener("click", () => {
+  const { container, version } = picked();
+  const group = rollout.group.value;
+  if (!window.confirm(`Roll out ${container} ${version} to group ${group}?\n\n`
+    + "Every device in it gets it, also ones that join later; one without the container "
+    + "installs it. Devices with their own version keep that.")) return;
+  act(() => api("POST", "/api/v1/admin/assign", { container, version, group }),
+    `${container} ${version} is on its way to group ${group}`);
+});
+$("to-ticked").addEventListener("click", () => {
+  const { container, version } = picked();
+  const devices = [...ticked];
+  const names = fleet.devices.filter((d) => ticked.has(d.id)).map((d) => d.name).join(", ");
+  if (!window.confirm(`Roll out ${container} ${version} to ${names}?\n\n`
+    + `From then on they follow their own version of ${container}, not their group's.`)) return;
+  act(() => api("POST", "/api/v1/admin/assign", { container, version, devices }),
+    `${container} ${version} is on its way to ${names}`);
+});
+$("move").addEventListener("click", () => {
+  const group = rollout.target.value.trim();
+  if (!group) { show("Type the group's name first", true); return; }
+  if (!window.confirm(`Move ${ticked.size} device(s) to group ${group}?\n\n`
+    + "They get the versions assigned to that group.")) return;
+  act(async () => {
+    for (const id of [...ticked]) {
+      await api("PUT", `/api/v1/admin/devices/${encodeURIComponent(id)}/group`, { group });
+      ticked.delete(id);
+    }
+    rollout.target.value = "";
+  }, `Moved to group ${group}`);
+});
+
+function renderCommands(commands) {
+  const body = $("commands");
+  body.replaceChildren();
+  const names = new Map(fleet.devices.map((d) => [d.id, d.name]));
+  for (const c of commands) {
+    const tr = el("tr");
+    tr.append(el("td", new Date(c.created * 1000).toLocaleString()), el("td", c.created_by),
+      el("td", names.get(c.device_id) || c.device_id),
+      el("td", `${WHAT[c.action]} ${c.container}`.trim()), el("td", commandResult(c)));
+    body.append(tr);
+  }
+  $("no-commands").hidden = commands.length > 0;
 }
 
 function renderAssignments(assignments) {
@@ -344,7 +540,8 @@ function renderAssignments(assignments) {
   body.replaceChildren();
   for (const a of assignments) {
     const tr = el("tr");
-    tr.append(el("td", `${a.kind} ${a.target}`), el("td", a.container),
+    const device = a.kind === "device" && fleet.devices.find((d) => d.id === a.target);
+    tr.append(el("td", `${a.kind} ${device ? device.name : a.target}`), el("td", a.container),
       el("td", a.version || "removed"));
     const td = el("td");
     tr.append(td);
@@ -397,18 +594,23 @@ function renderUsers(users) {
 
 async function refresh() {
   const admin = isAdmin();
-  const [d, a, s, u] = await Promise.all([
+  const [d, a, s, c, u] = await Promise.all([
     api("GET", "/api/v1/admin/devices"),
     api("GET", "/api/v1/admin/artifacts"),
     api("GET", "/api/v1/admin/assignments"),
+    api("GET", "/api/v1/admin/commands"),
     admin ? api("GET", "/api/v1/admin/users") : Promise.resolve({ users: [] }),
   ]);
   releases = a.artifacts;
+  fleet = { devices: d.devices, assignments: s.assignments };
   // Not under someone's open version list: the next round draws it.
   if (!document.activeElement || !document.activeElement.closest(".details select")) {
     renderDevices(d.devices);
   }
-  renderReleases(a.artifacts);
+  if (!document.activeElement || !document.activeElement.closest("#rollout select")) {
+    renderRollout();
+  }
+  renderCommands(c.commands);
   renderAssignments(s.assignments);
   if (admin) renderUsers(u.users);
 }
@@ -423,15 +625,31 @@ async function act(fn, done) {
   }
 }
 
+const TABS = ["devices", "rollout", "activity", "users"];
+let tab = TABS.includes(location.hash.slice(1)) ? location.hash.slice(1) : "devices";
+for (const b of document.querySelectorAll("#tabs button")) {
+  b.addEventListener("click", () => {
+    tab = b.dataset.tab;
+    history.replaceState(null, "", `#${tab}`);
+    show("");
+    enter(sessionStorage.getItem(USER) || "admin");
+  });
+}
+
 function enter(user, mustChange = false) {
   $("login-view").hidden = true;
   $("app-view").hidden = false;
   $("who").hidden = false;
   const role = sessionStorage.getItem(ROLE) || "admin";
   $("user").textContent = `${user} (${role})`;
+  if (tab === "users" && role !== "admin") tab = "devices";
   // A default or reset password: only the change until it's done.
-  for (const e of document.querySelectorAll("#app-view > :not(#password)")) {
-    e.hidden = mustChange || (e.classList.contains("admin-only") && role !== "admin");
+  for (const e of document.querySelectorAll("#app-view > :not(#password), #app-view .admin-only")) {
+    e.hidden = mustChange || (e.classList.contains("admin-only") && role !== "admin")
+      || (!!e.dataset.view && e.dataset.view !== tab);
+  }
+  for (const b of document.querySelectorAll("#tabs button")) {
+    b.setAttribute("aria-current", String(b.dataset.tab === tab));
   }
   $("password").hidden = !mustChange;
   $("must-change").hidden = !mustChange;
@@ -497,20 +715,7 @@ $("upload").addEventListener("submit", (ev) => {
       });
       f.reset();
     } finally { button.disabled = false; }
-  }, () => `${name} uploaded: update a device under Details, or a group below`);
-});
-
-$("assign").addEventListener("submit", (ev) => {
-  ev.preventDefault();
-  const f = ev.target;
-  const [container, version] = f.release.value.split("\u0000");
-  if (!version) { show("Upload a release first", true); return; }
-  if (f.kind.value === "group" && !window.confirm(
-    `Assign ${container} ${version} to every device in ${f.target.value}?\n\n`
-    + `Devices in it that don't have ${container} yet will install it.`)) return;
-  act(() => api("POST", "/api/v1/admin/assign",
-    { container, version, [f.kind.value]: f.target.value }),
-  `${container} ${version} assigned to ${f.kind.value} ${f.target.value}`);
+  }, () => `${name} uploaded: pick the devices below`);
 });
 
 $("password").addEventListener("submit", (ev) => {

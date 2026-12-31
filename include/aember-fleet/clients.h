@@ -49,6 +49,10 @@ class ControlSocket final : public ContainerControl {
   std::expected<void, std::string> Rollback(const std::string& name) override;
   std::expected<void, std::string> Add(const std::string& name) override;
   std::expected<void, std::string> Remove(const std::string& name) override;
+  std::expected<void, std::string> SetDisabled(const std::string& name,
+                                               bool disabled) override;
+  std::expected<void, std::string> Restart(const std::string& name) override;
+  std::expected<void, std::string> Shutdown(bool power_off) override;
 
  private:
   std::expected<nlohmann::json, std::string> Ask(const nlohmann::json& request);

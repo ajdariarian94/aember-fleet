@@ -53,8 +53,10 @@ and users, behind Caddy for a browser-trusted certificate:
 Or in a browser: `https://<server>:8443/` is the same as a page (log in,
 change the password, claim by code, see each device's state and versions and,
 under Details, every service and container it runs,
-assign uploaded releases to a group or device, manage users). Uploading stays on the
-command line, where the release key is. The page is static
+upload a signed release, update a container on one device with its Update button,
+assign releases to a group or device, manage users). The page takes the
+`.aember-release` file that aember-build-helper's `aember sign` writes: the
+release key stays on your machine. The page is static
 (`server/aember_fleet/web/`, no build step) on the same API; its session
 lasts while the tab is open.
 

@@ -64,9 +64,18 @@
         <p id="no-devices" class="hint" hidden>No devices yet: flash one with this server in its auth.json and switch it on.</p>
       </div>
 
+      <form id="upload" class="card admin-only">
+        <h2>Upload a release</h2>
+        <p class="hint">The <code>.aember-release</code> file that <code>aember sign --version … --release-key …</code> writes in the container's repository. The signing key stays on your machine, never on this server.</p>
+        <div class="row">
+          <label>Signed release <input name="file" type="file" accept=".aember-release" required></label>
+          <button type="submit" class="primary">Upload</button>
+        </div>
+      </form>
+
       <form id="assign" class="card admin-only">
         <h2>Roll out a release</h2>
-        <p class="hint">Releases are uploaded with <code>aember-fleet upload … --release-key</code>: the signing key stays on your machine, never on this server.</p>
+        <p class="hint">To every device of a group, or to one device (by its id). One container on one device: Details above.</p>
         <div class="row">
           <label>Release <select name="release" required></select></label>
           <label>To <select name="kind"><option value="group">group</option><option value="device">device</option></select></label>

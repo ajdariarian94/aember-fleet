@@ -42,6 +42,10 @@ customer's server (compose + Caddy, `new-customer.sh`); tests:
 - Device API paths and JSON: `app.py` and aember-auth's `fleet-client`
   and the agent's `clients.cpp`. The agent sends `?arch=<aember target>`
   with `desired`; aember-auth only knows the CPU.
+- The release file `.aember-release` is aember-build-helper's
+  (`aember-cli/aember/release.py`): a JSON line with manifest and signature,
+  then the package. `web/app.js` takes it apart and uploads with the same
+  headers as `aember-fleet upload`; the server checks it.
 - The status report (`POST /api/v1/device/status`): `containers` (what the
   fleet assigned and how it went), `system`, and `services` (everything that
   runs, from PID 1's `/host-logs/aember-status.json`: name, type `process` or

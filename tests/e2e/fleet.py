@@ -533,7 +533,7 @@ def fleet_install(system: System) -> None:
         )
 
         def containers(vm: Vm) -> dict[str, str]:
-            status = json.loads(vm.sh("cat /var/log/aember-status.json"))
+            status = vm.status()
             return {
                 s["name"]: s["state"]
                 for s in status["services"]

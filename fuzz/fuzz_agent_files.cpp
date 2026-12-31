@@ -45,6 +45,12 @@ struct NoControl final : ContainerControl {
   std::expected<void, std::string> Start(const std::string&) override {
     return {};
   }
+  std::expected<void, std::string> Add(const std::string&) override {
+    return {};
+  }
+  std::expected<void, std::string> Remove(const std::string&) override {
+    return {};
+  }
 };
 
 }  // namespace

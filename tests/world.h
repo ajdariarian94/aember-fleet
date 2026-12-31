@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -117,9 +118,62 @@ struct FakeControl final : ContainerControl {
     state[n] = Read(Image(n)).starts_with("crash") ? "failed" : "running";
     return {};
   }
+  /// containerd's own list, which survives a power loss.
+  std::set<std::string> Added() const {
+    std::set<std::string> names;
+    const auto j = nlohmann::json::parse(
+        Read(lib + "/containers.json"), nullptr, false);
+    if (j.is_object())
+      for (const auto& c : j["containers"]) names.insert(c["name"]);
+    return names;
+  }
+  void SaveAdded(const std::set<std::string>& names) {
+    auto list = nlohmann::json::array();
+    for (const auto& n : names) list.push_back({{"name", n}});
+    std::ofstream{lib + "/containers.json"}
+        << nlohmann::json{{"containers", list}}.dump();
+  }
+  std::expected<void, std::string> Add(const std::string& n) override {
+    if (on_call) on_call("add");
+    calls.push_back("add " + n);
+    const auto package = lib + "/packages/" + n + ".aember";
+    if (!fs::exists(package)) return std::unexpected("nothing to install");
+    fs::create_directories(lib + "/" + n);
+    fs::rename(package, Image(n));
+    if (on_call) on_call("add: installed, not listed");
+    auto names = Added();
+    names.insert(n);
+    SaveAdded(names);
+    state[n] = Read(Image(n)).starts_with("crash") ? "failed" : "running";
+    return {};
+  }
+  int busy = 0;  ///< so many removes are refused first
+  std::expected<void, std::string> Remove(const std::string& n) override {
+    if (on_call) on_call("remove");
+    if (busy > 0) {
+      --busy;
+      return std::unexpected("it is starting");
+    }
+    calls.push_back("remove " + n);
+    state.erase(n);
+    auto names = Added();
+    names.erase(n);
+    SaveAdded(names);
+    if (on_call) on_call("remove: unlisted, not deleted");
+    fs::remove_all(lib + "/" + n + ".prev");
+    fs::remove_all(lib + "/" + n);
+    return {};
+  }
 };
 
 struct World {
+  /// @p on_board false: a device without the container (it can be added).
+  explicit World(bool on_board) : World() {
+    if (on_board) return;
+    std::ofstream{config.containers_json} << R"({"containers":[]})";
+    fs::remove_all(control.lib + "/echo");
+    control.state.clear();
+  }
   std::string dir;
   ReleaseKey key;
   FakeFleet fleet;

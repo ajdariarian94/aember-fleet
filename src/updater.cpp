@@ -34,7 +34,41 @@ std::string Text(const nlohmann::json& j, const char* key) {
   return j[key].get<std::string>();
 }
 
+/// The names in a containers.json. Entries that aren't what aember writes
+/// are skipped, not fatal.
+std::set<std::string> ReadNames(const std::string& path) {
+  std::set<std::string> names;
+  std::ifstream in{path};
+  const auto j = nlohmann::json::parse(in, nullptr, false);
+  if (!j.is_object() || !j.contains("containers") ||
+      !j["containers"].is_array()) {
+    return names;
+  }
+  for (const auto& c : j["containers"]) {
+    const auto name = Text(c, "name");
+    if (!name.empty() && name.find('/') == std::string::npos &&
+        name.front() != '.') {
+      names.insert(name);
+    }
+  }
+  return names;
+}
+
 }  // namespace
+
+bool ValidContainerName(std::string_view name) {
+  const auto lower_or_digit = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+  };
+  return !name.empty() && name.size() <= 64 && lower_or_digit(name.front()) &&
+         std::ranges::all_of(name,
+                             [&](char c) {
+                               return lower_or_digit(c) || c == '.' ||
+                                      c == '_' || c == '-';
+                             }) &&
+         !name.ends_with(".prev") && !name.ends_with(".new") &&
+         name != "containers" && name != "packages" && name != "system";
+}
 
 std::expected<AgentConfig, std::string> ParseAgentConfig(
     const nlohmann::json& j) {
@@ -46,6 +80,15 @@ std::expected<AgentConfig, std::string> ParseAgentConfig(
   config.arch = Text(j, "arch");
   if (config.arch.empty()) return std::unexpected("'arch' is missing");
   config.health_seconds = Number(j, "health_seconds", 20, 1, 3600);
+  if (const auto it = j.find("allowed_containers"); it != j.end()) {
+    // Not what it should be: an error, not "anything goes".
+    if (!it->is_array() || !std::ranges::all_of(*it, [](const auto& n) {
+          return n.is_string();
+        })) {
+      return std::unexpected("'allowed_containers' must be a list of names");
+    }
+    config.allowed = it->get<std::set<std::string>>();
+  }
   return config;
 }
 
@@ -64,6 +107,9 @@ std::expected<Desired, std::string> ParseDesired(const nlohmann::json& j) {
     if (const auto it = j.find("system"); it != j.end() && !it->is_null()) {
       d.system = entry(*it);
     }
+    if (const auto it = j.find("remove"); it != j.end()) {
+      d.remove = it->get<std::vector<std::string>>();
+    }
   } catch (const nlohmann::json::exception& e) {
     return std::unexpected(std::format("desired state: {}", e.what()));
   }
@@ -81,21 +127,11 @@ Updater::Updater(AgentConfig config, FleetApi& fleet, ContainerControl& control,
 }
 
 void Updater::LoadContainers() {
-  containers_.clear();
-  std::ifstream in{config_.containers_json};
-  const auto j = nlohmann::json::parse(in, nullptr, false);
-  if (!j.is_object() || !j.contains("containers") ||
-      !j["containers"].is_array()) {
-    return;
-  }
-  for (const auto& c : j["containers"]) {
-    // Entries that aren't what aember writes are skipped, not fatal.
-    const auto name = Text(c, "name");
-    if (!name.empty() && name.find('/') == std::string::npos &&
-        name.front() != '.') {
-      containers_.insert(name);
-    }
-  }
+  board_ = ReadNames(config_.containers_json);
+  added_ =
+      ReadNames(config_.host_root + "/var/lib/aember/containers.json");
+  // In both: the image brings it now, and containerd counts it there.
+  std::erase_if(added_, [&](const auto& n) { return board_.contains(n); });
 }
 
 std::string Updater::InstalledDir(const std::string& name) const {
@@ -121,6 +157,7 @@ void Updater::LoadState() {
       }
     }
     entry.pending = Text(e, "pending");
+    entry.adding = e.contains("adding") && e["adding"] == true;
     if (e.contains("interrupted") && e["interrupted"].is_object()) {
       for (const auto& [v, n] : e["interrupted"].items()) {
         if (n.is_number_integer())
@@ -172,6 +209,7 @@ void Updater::SaveState() const {
     auto& c = j["containers"][name];
     c = {{"version", e.version}, {"failed", e.failed}};
     if (!e.pending.empty()) c["pending"] = e.pending;
+    if (e.adding) c["adding"] = true;
     if (!e.interrupted.empty()) c["interrupted"] = e.interrupted;
   }
   std::error_code ec;
@@ -191,30 +229,84 @@ void Updater::SaveState() const {
   DurableRename(tmp, config_.state_file, ec);
 }
 
-void Updater::Recover() {
+bool Updater::Recover() {
   // (A swap cut off by a power loss is containerd's to repair: it recovers
   // its package directories at its start.)
   // An update cut short (power loss, agent stopped): its image never proved
   // itself. Counted first (and saved), so a recovery cut short counts too.
+  bool all = true;
   for (auto& [name, e] : entries_) {
     if (e.pending.empty()) continue;
     const std::string version = e.pending;
-    const int n = ++e.interrupted[version];
-    if (n >= kMaxInterrupts) e.failed.insert(version);
-    SaveState();
-    std::cerr << "aember-fleet-agent: " << name << " " << version
-              << ": update was interrupted (" << n << "), rolling back\n";
+    if (!counted_) {
+      const int n = ++e.interrupted[version];
+      if (n >= kMaxInterrupts) e.failed.insert(version);
+      SaveState();
+      std::cerr << "aember-fleet-agent: " << name << " " << version
+                << ": update was interrupted (" << n << "), rolling back\n";
+    }
     std::error_code ec;
     // The package may still wait in the inbox (cut off before the
     // install): it must not be installed by containerd's next start.
     fs::remove(InboxPackage(name), ec);
-    if (containers_.contains(name) &&
-        fs::exists(InstalledDir(name) + ".prev", ec)) {
+    if (e.adding && !board_.contains(name)) {
+      if (!Undo(name)) {
+        all = false;  // still pending: the next round tries again
+        continue;
+      }
+    } else if ((board_.contains(name) || added_.contains(name)) &&
+               fs::exists(InstalledDir(name) + ".prev", ec)) {
       RollBack(name);
     }
     e.pending.clear();
+    e.adding = false;
     SaveState();
   }
+  counted_ = true;
+  return all;
+}
+
+bool Updater::Undo(const std::string& name) {
+  std::string error;
+  for (int i = 0; i < 10; ++i) {
+    if (i > 0 && !sleep_(std::chrono::seconds{1})) return false;
+    if (auto r = control_.Remove(name); r) {
+      added_.erase(name);
+      return true;
+    } else {
+      error = r.error();
+    }
+  }
+  std::cerr << "aember-fleet-agent: " << name << ": remove: " << error << '\n';
+  return false;
+}
+
+void Updater::RemoveContainer(const std::string& name) {
+  // Nothing of it here (removed before), and nothing to say about it.
+  if (!board_.contains(name) && !added_.contains(name) &&
+      !entries_.contains(name)) {
+    return;
+  }
+  auto& e = entries_[name];
+  if (!ValidContainerName(name)) {
+    e.state = "error";
+    e.error = "not a container name";
+    return;
+  }
+  if (board_.contains(name)) {
+    e.state = "error";
+    e.error = "it is part of the system image: it can't be removed";
+    return;
+  }
+  if (auto r = control_.Remove(name); !r) {
+    e.state = "error";
+    e.error = "remove: " + r.error();
+    return;
+  }
+  std::cerr << "aember-fleet-agent: " << name << " removed\n";
+  added_.erase(name);
+  entries_.erase(name);  // also its failed versions: a new start
+  SaveState();
 }
 
 nlohmann::json Updater::Status() const {
@@ -239,20 +331,24 @@ void Updater::LoadServices() {
   const auto status = nlohmann::json::parse(in, nullptr, false);
   if (status.is_object() && status.contains("services")) {
     services_ = RunningServices(status);
+    for (auto& s : services_) {
+      if (s["type"] == "container" &&
+          added_.contains(s["name"].get<std::string>())) {
+        s["added"] = true;  // it can be removed
+      }
+    }
   }
 }
 
 int Updater::RunOnce() {
   LoadContainers();
-  if (!recovered_) {
-    Recover();
-    recovered_ = true;
-  }
+  if (!recovered_) recovered_ = Recover();
   auto desired = fleet_.GetDesired();
   if (!desired) {
     std::cerr << "aember-fleet-agent: " << desired.error() << '\n';
     return 15;  // aember-auth may still be enrolling: ask again soon
   }
+  for (const auto& name : desired->remove) RemoveContainer(name);
   for (const auto& want : desired->containers) Update(want);
   bool reboot = false;
   if (desired->system) {
@@ -287,6 +383,13 @@ void Updater::Update(const DesiredContainer& want) {
     e.state = std::move(state);
     e.error = std::move(error);
   };
+  const bool adding =
+      !board_.contains(want.name) && !added_.contains(want.name);
+  if (adding) e.version.clear();  // gone since (e.g. another system image)
+  if (!e.pending.empty()) {
+    fail("error", "an interrupted install could not be undone yet");
+    return;
+  }
   if (e.version == want.version) {
     e.state = "current";
     return;
@@ -306,8 +409,12 @@ void Updater::Update(const DesiredContainer& want) {
          "off)");
     return;
   }
-  if (!containers_.contains(want.name)) {
-    fail("error", "no such container on this device");
+  if (!ValidContainerName(want.name)) {
+    fail("error", "not a container name");
+    return;
+  }
+  if (adding && config_.allowed && !config_.allowed->contains(want.name)) {
+    fail("error", "this device's fleet.json doesn't allow this container");
     return;
   }
   auto m = VerifyManifest(config_.release_key, want.manifest, want.signature);
@@ -323,8 +430,12 @@ void Updater::Update(const DesiredContainer& want) {
     return;
   }
   std::cerr << "aember-fleet-agent: " << want.name << ": "
-            << (e.version.empty() ? "image" : e.version) << " -> "
+            << (adding              ? "new"
+                : e.version.empty() ? "image"
+                                    : e.version)
+            << " -> "
             << want.version << '\n';
+  e.adding = adding;
   if (auto r = Install(want, *m, e); !r) {
     fail("error", r.error());
     return;
@@ -333,18 +444,27 @@ void Updater::Update(const DesiredContainer& want) {
     case Health::kHealthy:
       e.version = want.version;
       e.pending.clear();
+      e.adding = false;
       e.state = "updated";
       std::cerr << "aember-fleet-agent: " << want.name << " " << want.version
                 << " runs\n";
       break;
     case Health::kUnhealthy:
       std::cerr << "aember-fleet-agent: " << want.name << " " << want.version
-                << " didn't stay up: rolling back\n";
-      RollBack(want.name);
+                << " didn't stay up: "
+                << (adding ? "removing it again" : "rolling back") << "\n";
       e.failed.insert(want.version);
-      e.pending.clear();
       e.state = "rolled-back";
-      e.error = std::format("version {} didn't stay running", want.version);
+      e.error = std::format("version {} didn't stay running{}",
+                            want.version,
+                            adding ? ": removed again" : "");
+      if (adding && !Undo(want.name)) {
+        recovered_ = false;  // still pending: the next round tries again
+        break;
+      }
+      if (!adding) RollBack(want.name);
+      e.pending.clear();
+      e.adding = false;
       break;
     case Health::kInterrupted:
       // Stopping: the next agent rolls it back (still pending).
@@ -524,12 +644,16 @@ std::expected<void, std::string> Updater::Install(const DesiredContainer& want,
   // containerd stops the container, checks the package (its own signature
   // too), keeps the installed version as <name>.prev, starts the new one.
   // A failed install leaves the old version running.
-  if (auto r = control_.Install(want.name); !r) {
+  // One the device doesn't have is added (and gone again if that fails).
+  if (auto r = e.adding ? control_.Add(want.name) : control_.Install(want.name);
+      !r) {
     fs::remove(package, ec);
     e.pending.clear();
+    e.adding = false;
     SaveState();
     return std::unexpected("install: " + r.error());
   }
+  if (e.adding) added_.insert(want.name);
   return {};
 }
 

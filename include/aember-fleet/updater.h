@@ -56,7 +56,13 @@ struct Desired {
   std::vector<DesiredContainer> containers;
   /// The system version to run (absent: the server assigns none).
   std::optional<DesiredContainer> system;
+  /// Added containers that must go.
+  std::vector<std::string> remove;
 };
+
+/// aember's rule for package names (its utils/package ValidName): the name
+/// becomes a path on the device.
+bool ValidContainerName(std::string_view name);
 
 /// Parse GET /api/v1/device/desired.
 std::expected<Desired, std::string> ParseDesired(const nlohmann::json& j);
@@ -88,6 +94,11 @@ class ContainerControl {
   /// Back to the version before the last install.
   virtual std::expected<void, std::string> Rollback(
       const std::string& name) = 0;
+  /// Install the package waiting in the inbox as a container this device
+  /// doesn't have yet; it is there after a reboot too.
+  virtual std::expected<void, std::string> Add(const std::string& name) = 0;
+  /// Stop and delete an added container, or what an interrupted Add left.
+  virtual std::expected<void, std::string> Remove(const std::string& name) = 0;
 };
 
 /// aember-updated (its control socket on a device): the A/B system update
@@ -114,6 +125,9 @@ struct AgentConfig {
   std::string host_root = "/host";
   std::string state_file = "/var/lib/aember-fleet/state.json";
   int health_seconds = 20;
+  /// fleet.json "allowed_containers": the only ones the fleet may add to
+  /// this device (unset: any that is signed with the release key).
+  std::optional<std::set<std::string>> allowed;
   /// PID 1's status file (every service and container with its state);
   /// aember-containerd binds the device's /var/log at /host-logs.
   std::string status_file = "/host-logs/aember-status.json";
@@ -128,7 +142,8 @@ struct AgentConfig {
 inline constexpr int kMaxInterrupts = 2;
 
 /// fleet.json: release_public_key (base64), arch, health_seconds (1..3600,
-/// default 20); errors name the bad field.
+/// default 20), allowed_containers (names, optional); errors name the bad
+/// field.
 std::expected<AgentConfig, std::string> ParseAgentConfig(
     const nlohmann::json& j);
 
@@ -172,6 +187,7 @@ class Updater {
     std::string version;           ///< installed through the fleet, or ""
     std::set<std::string> failed;  ///< versions that were rolled back
     std::string pending;  ///< version being installed (saved before the swap)
+    bool adding = false;  ///< the pending one wasn't on the device before
     std::map<std::string, int> interrupted;  ///< version -> interruptions
     std::string state;                       ///< "current", "updated", ...
     std::string error;
@@ -182,11 +198,16 @@ class Updater {
   void LoadServices();
   void LoadState();
   void SaveState() const;
-  void Recover();
+  /// False if an interrupted install couldn't be undone yet.
+  bool Recover();
+  void RemoveContainer(const std::string& name);
   void Update(const DesiredContainer& want);
   std::expected<void, std::string> Install(const DesiredContainer& want,
                                            const Manifest& m, Entry& e);
   void RollBack(const std::string& name);
+  /// Remove a container whose Add failed or was cut off. containerd may be
+  /// starting it just now: asks again for a while.
+  bool Undo(const std::string& name);
   /// The system update; true if the device must reboot now (after the
   /// round's report).
   bool UpdateSystem(const DesiredContainer& want);
@@ -205,9 +226,11 @@ class Updater {
   FleetApi& fleet_;
   ContainerControl& control_;
   Sleep sleep_;
-  std::set<std::string> containers_;  ///< what containers.json lists
+  std::set<std::string> board_;  ///< the image's (/etc/aember/containers.json)
+  std::set<std::string> added_;  ///< added since (containerd's own list)
   std::map<std::string, Entry> entries_;
   bool recovered_ = false;
+  bool counted_ = false;  ///< interruptions count once per agent start
   SystemControl* system_ = nullptr;
   /// The system's line in the status report: state, version, error.
   nlohmann::json system_status_;

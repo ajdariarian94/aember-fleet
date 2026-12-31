@@ -121,6 +121,93 @@ int main() {
     }
     CHECK(found);
   }
+  {  // a container the device didn't have: added, updated like any other,
+     // removed; a second agent knows it
+    World w{false};
+    std::ofstream{w.config.status_file} << R"({"services":[
+      {"name":"echo","state":"running","type":"container"}]})";
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.Assign("2", "v2 image");
+    u.RunOnce();
+    CHECK_EQ(Read(w.image), std::string{"v2 image"});
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"updated"});
+    CHECK(w.fleet.reports.back()["services"][0]["added"] == true);
+    w.Assign("3", "v3 image");
+    Updater again{w.config, w.fleet, w.control, NoSleep};
+    again.RunOnce();
+    CHECK_EQ(Read(w.image), std::string{"v3 image"});
+    CHECK(w.control.calls ==
+          (std::vector<std::string>{"add echo", "install echo"}));
+    w.fleet.desired.containers.clear();
+    w.fleet.desired.remove = {"echo"};
+    again.RunOnce();
+    CHECK(!fs::exists(w.control.lib + "/echo"));
+    CHECK(!fs::exists(w.control.lib + "/echo.prev"));
+    CHECK(w.fleet.reports.back()["containers"].empty());
+    const auto calls = w.control.calls.size();
+    again.RunOnce();  // gone already: containerd isn't asked again
+    CHECK_EQ(w.control.calls.size(), calls);
+    w.fleet.desired.remove.clear();
+    w.Assign("2", "v2 image");
+    again.RunOnce();
+    CHECK_EQ(Read(w.image), std::string{"v2 image"});
+  }
+  {  // a new container that crashes is gone again, and isn't tried again
+    World w{false};
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.Assign("3", "crash image");
+    w.control.busy = 3;  // containerd is starting it again just then
+    u.RunOnce();
+    CHECK(!fs::exists(w.control.lib + "/echo"));
+    CHECK(w.control.Added().empty());
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"rolled-back"});
+    CHECK_EQ(w.Echo()["version"].get<std::string>(), std::string{});
+    u.RunOnce();
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"failed"});
+    CHECK_EQ(w.fleet.downloads, 1);
+    w.Assign("4", "v4 image");
+    u.RunOnce();
+    CHECK_EQ(Read(w.image), std::string{"v4 image"});
+  }
+  {  // containerd can't remove it for a whole round: kept pending, undone in
+     // the next one, never recorded as installed
+    World w{false};
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.Assign("3", "crash image");
+    w.control.busy = 10;
+    u.RunOnce();
+    CHECK(fs::exists(w.control.lib + "/echo"));
+    u.RunOnce();
+    CHECK(!fs::exists(w.control.lib + "/echo"));
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"failed"});
+  }
+  {  // the image's own container is never removed
+    World w;
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.fleet.desired.remove = {"echo", "nope", "../x"};
+    u.RunOnce();
+    CHECK_EQ(Read(w.image), std::string{"v1 image"});
+    CHECK(w.control.calls.empty());
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"error"});
+  }
+  {  // fleet.json may limit what can be added, not what is there
+    World w{false};
+    w.config.allowed = std::set<std::string>{"other"};
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    w.Assign("2", "v2 image");
+    u.RunOnce();
+    CHECK(w.control.calls.empty());
+    CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"error"});
+    World there;
+    there.config.allowed = std::set<std::string>{};
+    Updater v{there.config, there.fleet, there.control, NoSleep};
+    there.Assign("2", "v2 image");
+    v.RunOnce();
+    CHECK_EQ(there.Echo()["state"].get<std::string>(), std::string{"updated"});
+  }
+  for (const char* bad : {"", "../x", "a/b", ".x", "Up", "x.prev", "packages"})
+    CHECK(!ValidContainerName(bad));
+  CHECK(ValidContainerName("aember-clock"));
   {  // the package is in the inbox, complete, and the update saved as
      // pending, before containerd is asked to install it
     World w;
@@ -233,6 +320,13 @@ int main() {
     c = ParseAgentConfig(
         {{"release_public_key", pub}, {"arch", kArch}, {"health_seconds", -4}});
     CHECK(c.has_value() && c->health_seconds == 1);
+    CHECK(c.has_value() && !c->allowed);
+    nlohmann::json limited{{"release_public_key", pub}, {"arch", kArch}};
+    limited["allowed_containers"] = nlohmann::json::array({"a"});
+    c = ParseAgentConfig(limited);
+    CHECK(c.has_value() && c->allowed == std::set<std::string>{"a"});
+    limited["allowed_containers"] = "a";  // not a list: refused, not ignored
+    CHECK(!ParseAgentConfig(limited).has_value());
   }
   {
     // Regression: the state file's rename wasn't synced (only the file

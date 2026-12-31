@@ -51,6 +51,9 @@ customer's server (compose + Caddy, `new-customer.sh`); tests:
   runs, from PID 1's `/host-logs/aember-status.json`: name, type `process` or
   `container`, state; absent from agents up to v0.1.1). The web page joins
   `services` and `containers` by name.
+- Removal: an assignment with version '' (`store.REMOVED`; a device's beats
+  its group's), sent to the agent as `"remove": [names]`. The agent marks
+  containers it can remove with `"added": true` in `services`.
 - aember-containerd's control socket (aember `services/containerd/
   include/.../control.h`).
 - aember-updated's control socket (aember `services/updated/include/.../
@@ -86,8 +89,11 @@ by containerd against the board's /etc/aember/keys).
   server image is not part of it.
 - The release private key never goes to the server: the server and the
   devices only verify. Uploads without a valid signature are refused.
-- The agent never updates itself, and only containers in the device's
-  `containers.json`.
+- The agent never updates itself. A container the device doesn't have is
+  added (containerd's `add`; its list is `/var/lib/aember/containers.json`)
+  and removed again if it doesn't stay up or was cut off (`adding` next to
+  `pending` in the state file). The image's own containers, aember-auth and
+  the agent are never removed.
 - Licensing: the agent ships under the Aember License, so it must not link
   GPL code. Ed25519 is Monocypher's (`third_party/monocypher`, vendored
   4.0.2, BSD-2-Clause). SHA-256 is mbedTLS's,

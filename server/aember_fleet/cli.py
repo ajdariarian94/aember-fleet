@@ -14,6 +14,7 @@
     aember-fleet artifacts
     aember-fleet assign CONTAINER VERSION (--group G | --device ID)
     aember-fleet unassign CONTAINER (--group G | --device ID)
+    aember-fleet remove CONTAINER (--group G | --device ID)
 
 Admin commands talk to --server (default https://localhost:8443) with the
 session of `login` (~/.config/aember-fleet/session.json), else the admin
@@ -311,7 +312,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--arch", required=True)
     p.add_argument("--release-key", type=Path, required=True)
     sub.add_parser("artifacts")
-    for name in ("assign", "unassign"):
+    for name in ("assign", "unassign", "remove"):
         p = sub.add_parser(name)
         p.add_argument("container")
         if name == "assign":

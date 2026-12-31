@@ -7,7 +7,7 @@ being stopped) at any point and the server changing the assignment at any
 time.
 
 ```bash
-spec/tla/check.sh          # both models, a few seconds
+spec/tla/check.sh          # every model, a few seconds
 spec/tla/check.sh Fleet    # one
 ```
 
@@ -32,11 +32,12 @@ memory; the next agent starts from its state file.
 | `LinkPrev`, `Stop`, `Swap2`: aember-containerd's `install` (stop; unpack into `.<name>.new`, then `renameat2(RENAME_EXCHANGE)` with `<name>`, the old one becoming `<name>.prev`: `LinkPrev` and `Swap2` in one atomic step, which the model's two steps over-approximate) | `Install` → aember `utils/package` `Install` |
 | `Health` | `Check` |
 | `Rollback`: containerd's `rollback` (swap `<name>` and `<name>.prev`), version marked failed | `RollBack` → aember `utils/package` `Rollback` |
+| `Restore`, `Rollback` of a container that wasn't there before (`savedAdding`): containerd's `remove` | `Undo` |
 | `Save` | `SaveState` |
 | `PowerLoss`, `Assign(v)`: the environment, bounded | |
 
 Constants: `Versions`, `Good` (versions that stay up), `Initial` (the
-shipped image), `MaxLosses`, `MaxChanges`, `MaxInterrupts`
+shipped image, or `None`: a container added to a running device), `MaxLosses`, `MaxChanges`, `MaxInterrupts`
 (`kMaxInterrupts`, 2), `Fixed` (the agent now, or before this model).
 
 Properties:
@@ -51,6 +52,7 @@ Properties:
 | Model | |
 |-------|---|
 | `Fleet` | the agent now: all properties hold (v1 shipped, v2 good, v3 crashes; 2 power losses, 2 assignment changes) |
+| `FleetAdd` | the same agent, a container the device did not have: it is added, or gone again |
 | `FleetBefore` | **expected to fail**: the agent before this model |
 
 ## Found by the model (fixed)

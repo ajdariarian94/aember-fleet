@@ -21,6 +21,8 @@ Admin (Authorization: Bearer <data/admin.token>):
     GET  /api/v1/admin/artifacts
     POST /api/v1/admin/assign           {container, version, group | device}
     POST /api/v1/admin/unassign         {container, group | device}
+    POST /api/v1/admin/remove           {container, group | device}: take an
+                                        added container off the device(s)
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from . import security
-from .store import Store
+from .store import REMOVED, Store
 
 TOKEN_TTL = 900  # s: device access tokens
 ADMIN_TTL = 12 * 3600  # s: admin sessions (`aember-fleet login`)
@@ -59,6 +61,8 @@ POLL_INTERVAL = int(os.environ.get("AEMBER_FLEET_POLL_INTERVAL", "60"))
 # Releases and assignments of this name are system images (.aember-os,
 # aember's doc/system-updates.md), not a container.
 SYSTEM = "aember-os"
+# A device without them is lost to the fleet: never removed.
+FLEET_CONNECTION = ("aember-auth", "aember-fleet-agent")
 
 
 class DataDir:
@@ -135,6 +139,8 @@ class Service(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     type: str = Field(pattern=r"^(process|container)$")
     state: str = Field(max_length=128)
+    # A container added to the device, not the image's: it can be removed.
+    added: bool = False
 
 
 class Status(BaseModel):
@@ -392,6 +398,9 @@ def create_app(data_path: Path) -> FastAPI:
             "poll_interval": POLL_INTERVAL,
             "containers": [e for e in entries if e["name"] != SYSTEM],
             "system": system,
+            "remove": sorted(
+                c for c, v in store.desired(device).items() if v == REMOVED
+            ),
         }
 
     @app.get("/api/v1/device/artifacts/{artifact_id}")
@@ -517,6 +526,7 @@ def create_app(data_path: Path) -> FastAPI:
 
     def device_view(row) -> dict:
         claimed = bool(row["claimed"])
+        wanted = store.desired(row)
         return {
             "id": row["id"],
             "name": row["name"],
@@ -531,7 +541,8 @@ def create_app(data_path: Path) -> FastAPI:
             "enrolled": row["enrolled"],
             "last_seen": row["last_seen"],
             "status": json.loads(row["status"]) if row["status"] else None,
-            "desired": store.desired(row),
+            "desired": {c: v for c, v in wanted.items() if v != REMOVED},
+            "remove": sorted(c for c, v in wanted.items() if v == REMOVED),
         }
 
     @app.get("/api/v1/admin/devices", dependencies=[Depends(viewer_auth)])
@@ -612,6 +623,14 @@ def create_app(data_path: Path) -> FastAPI:
             raise HTTPException(404, f"no artifact {body.container} {body.version}")
         kind, tgt = target(body)
         store.assign(kind, tgt, body.container, body.version)
+        return {"ok": True}
+
+    @app.post("/api/v1/admin/remove", dependencies=[Depends(admin_auth)])
+    def remove(body: Assign):
+        if body.container == SYSTEM or body.container in FLEET_CONNECTION:
+            raise HTTPException(422, f"{body.container} can't be removed")
+        kind, tgt = target(body)
+        store.assign(kind, tgt, body.container, REMOVED)
         return {"ok": True}
 
     @app.get("/api/v1/admin/assignments", dependencies=[Depends(viewer_auth)])

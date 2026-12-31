@@ -195,11 +195,16 @@ class FleetServer:
 
 
 def device_image(
-    system: System, server: FleetServer, label: str, extra: dict | None = None
+    system: System,
+    server: FleetServer,
+    label: str,
+    extra: dict | None = None,
+    join: bool = True,
 ) -> Path:
     """A copy of the packed image with aember-auth and the agent installed
-    and set up for @p server (a join token for one device); @p extra: more
-    files (path in the image -> content)."""
+    and set up for @p server (a join token for one device, or @p join False:
+    it waits to be claimed); @p extra: more files (path in the image ->
+    content)."""
     files = {
         **(extra or {}),
         "/etc/aember/auth/auth.json": json.dumps(
@@ -207,7 +212,7 @@ def device_image(
                 "server": server.url,
                 "connect": HOST_FROM_QEMU,
                 "ca": "/etc/aember-auth/ca.pem",
-                "join_token": server.join_token(),
+                **({"join_token": server.join_token()} if join else {}),
                 "name": f"e2e-{label}",
             },
             indent=2,
@@ -502,6 +507,120 @@ def fleet_power_loss(system: System) -> None:
             vm.wait_until(
                 lambda: vm.states().get(APP) == "running", 60, f"{APP} running"
             )
+
+
+@scenario(
+    "fleet-install",
+    "A device with no app containers is claimed; aember-stats is installed on "
+    "it, is there after a power loss and is updated; one that exits at once is "
+    "removed again by itself; aember-stats is removed",
+)
+def fleet_install(system: System) -> None:
+    images = app_versions(system, {"1": True, "2": True, "3": False})
+    only = {"allow_unsigned": True, "containers": []}
+    for name in ("auth", "agent"):
+        entry = json.loads((Path(system.input(name)) / "container.json").read_text())
+        only["containers"].append(entry)
+    fleet_connection = {c["name"] for c in only["containers"]}
+
+    with FleetServer(system.input("server-image")) as server:
+        image = device_image(
+            system,
+            server,
+            system.name,
+            {"/etc/aember/containers.json": json.dumps(only)},
+            join=False,
+        )
+
+        def containers(vm: Vm) -> dict[str, str]:
+            status = json.loads(vm.sh("cat /var/log/aember-status.json"))
+            return {
+                s["name"]: s["state"]
+                for s in status["services"]
+                if s["type"] == "container"
+            }
+
+        def until(vm: Vm, check, what: str, timeout: int = UPDATE_TIMEOUT):
+            try:
+                return vm.wait_until(check, timeout, what)
+            except AssertionError as e:
+                raise AssertionError(f"{e}\n{diagnostics(server, vm)}") from None
+
+        def reported(name: str) -> dict | None:
+            status = server.devices()[0].get("status") or {}
+            return next(
+                (s for s in status.get("services", []) if s["name"] == name), None
+            )
+
+        with system.boot(rootfs=image, snapshot=False) as vm:
+            vm.wait_ready(UP_TIMEOUT)
+            vm.open_shell()
+            until(
+                vm,
+                lambda: containers(vm) == dict.fromkeys(fleet_connection, "running"),
+                "only the fleet connection runs",
+            )
+            code = until(
+                vm,
+                lambda: (server.devices() or [{}])[0].get("claim_code"),
+                "the device waits to be claimed",
+            )
+            server.admin("claim", code, "--group", GROUP)
+            wait_enrolled(server, vm)
+
+            server.upload(images["1"].package, APP, "1")
+            server.assign(APP, "1")
+            wait_status(server, vm, "1", {"updated", "current"})
+            until(
+                vm,
+                lambda: "aember-stats v1" in running_app_version(vm)
+                and containers(vm).get(APP) == "running",
+                "aember-stats v1 runs",
+                60,
+            )
+            service = until(vm, lambda: reported(APP), "it is reported", 60)
+            if not service["added"]:
+                raise vm.fail(f"not reported as added: {service}")
+        # (QEMU killed: a power loss)
+
+        with system.boot(rootfs=image, snapshot=False) as vm:
+            vm.wait_ready(UP_TIMEOUT)
+            vm.open_shell()
+            until(
+                vm,
+                lambda: "aember-stats v1" in running_app_version(vm)
+                and containers(vm).get(APP) == "running",
+                "aember-stats runs again after the reboot",
+            )
+            # Updated like the image's own containers.
+            server.upload(images["2"].package, APP, "2")
+            server.assign(APP, "2")
+            wait_status(server, vm, "2", {"updated", "current"})
+
+            # Removed: stopped, deleted, gone from the status.
+            def removed() -> bool:
+                gone = vm.run(f"ls -d /var/lib/aember/{APP}*")[0] != 0
+                return gone and APP not in containers(vm)
+
+            server.admin("remove", APP, "--group", GROUP)
+            until(vm, removed, "aember-stats removed")
+            until(vm, lambda: reported(APP) is None, "the server knows", 60)
+
+            # One that exits at once goes by itself, and isn't tried again.
+            server.upload(images["3"].package, APP, "3")
+            server.assign(APP, "3")
+
+            def failed() -> bool:
+                c = server.container_status(APP)
+                return "3" in c.get("failed_versions", []) and not c.get("version")
+
+            until(vm, failed, "v3 failed")
+            until(vm, removed, "v3 is gone again", 30)
+            if containers(vm) != dict.fromkeys(fleet_connection, "running"):
+                raise vm.fail(f"left: {containers(vm)}")
+            log = vm.sh(f"cat {AGENT_LOG}")
+            if "3 didn't stay up: removing it again" not in log:
+                raise vm.fail(f"no removal in the agent's log:\n{log}")
 
 
 # The name the system (aember's A/B update, an .aember-os image) is released

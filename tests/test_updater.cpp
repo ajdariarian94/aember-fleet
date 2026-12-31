@@ -73,6 +73,39 @@ int main() {
       CHECK_EQ(w.Echo()["state"].get<std::string>(), std::string{"error"});
     }
   }
+  {  // everything that runs is reported, also what the fleet never assigned
+    World w;
+    Updater u{w.config, w.fleet, w.control, NoSleep};
+    u.RunOnce();
+    CHECK(!w.fleet.reports.back().contains("services"));  // no status file
+    std::ofstream{w.config.status_file} << R"({"pid1":{},"services":[
+      {"name":"aember-netd","state":"running","type":"process","since_ms":5},
+      {"name":"echo","state":"failed","type":"container"}]})";
+    u.RunOnce();
+    CHECK(w.fleet.reports.back()["services"] == nlohmann::json::parse(R"([
+      {"name":"aember-netd","state":"running","type":"process"},
+      {"name":"echo","state":"failed","type":"container"}])"));
+    CHECK_EQ(w.fleet.reports.back()["containers"].size(), std::size_t{0});
+    std::ofstream{w.config.status_file} << R"({"services":[{"na)";
+    u.RunOnce();  // read while PID 1 rewrites it: the last good one
+    CHECK_EQ(w.fleet.reports.back()["services"].size(), std::size_t{2});
+  }
+  {  // a status file that isn't what aember writes
+    using nlohmann::json;
+    CHECK(RunningServices(json{}) == json::array());
+    CHECK(RunningServices({{"services", 3}}) == json::array());
+    CHECK(RunningServices(json::parse(
+              R"({"services":[1,{},{"name":7},{"name":"a","state":[]}]})")) ==
+          json::parse(R"([{"name":"a","state":"","type":"process"}])"));
+    auto many = json::array();
+    for (int i = 0; i < 1000; ++i)
+      many.push_back({{"name", std::to_string(i)}});
+    many.push_back({{"name", std::string(kMaxText + 1, 'x')}});
+    CHECK_EQ(RunningServices({{"services", many}}).size(), kMaxServices);
+    const auto longest = RunningServices(
+        {{"services", {{{"name", "a"}, {"state", std::string(500, 'x')}}}}});
+    CHECK_EQ(longest[0]["state"].get<std::string>(), std::string{});
+  }
   {  // a container the device doesn't have
     World w;
     Updater u{w.config, w.fleet, w.control, NoSleep};

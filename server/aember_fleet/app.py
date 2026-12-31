@@ -129,8 +129,18 @@ class TokenRequest(BaseModel):
     signature: str
 
 
+class Service(BaseModel):
+    """One program or container on the device, from PID 1's status."""
+
+    name: str = Field(min_length=1, max_length=128)
+    type: str = Field(pattern=r"^(process|container)$")
+    state: str = Field(max_length=128)
+
+
 class Status(BaseModel):
-    containers: list[dict] = []
+    containers: list[dict] = []  # what the fleet assigned, and how it went
+    # Everything that runs (None: an older agent that doesn't report it).
+    services: list[Service] | None = Field(None, max_length=256)
     system: dict | None = None
 
 

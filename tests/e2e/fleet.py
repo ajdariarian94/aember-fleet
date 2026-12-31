@@ -331,6 +331,29 @@ def wait_enrolled(server: FleetServer, vm: Vm) -> dict:
         raise AssertionError(f"{e}\n--- fleet server ---\n{server.logs()}") from None
 
 
+def wait_services(server: FleetServer, vm: Vm) -> None:
+    """The device reports what it runs: services and containers."""
+    want = {
+        ("aember-netd", "process"),
+        ("aember-containerd", "process"),
+        (APP, "container"),
+        ("aember-fleet-agent", "container"),
+    }
+
+    def running() -> bool:
+        status = server.devices()[0].get("status") or {}
+        return want <= {
+            (s["name"], s["type"])
+            for s in status.get("services", [])
+            if s["state"].lower() == "running"
+        }
+
+    try:
+        vm.wait_until(running, 60, "services and containers in the report")
+    except AssertionError as e:
+        raise AssertionError(f"{e}\n{diagnostics(server, vm)}") from None
+
+
 def wait_status(server: FleetServer, vm: Vm, version: str, states: set[str]) -> dict:
     """The device reports aember-stats at @p version in one of @p states."""
 
@@ -389,6 +412,7 @@ def fleet_update(system: System) -> None:
         with system.boot(rootfs=image) as vm:
             boot_up(system, vm)
             device = wait_enrolled(server, vm)
+            wait_services(server, vm)
             if vm.run(f"test -s {AUTH_DEVICE}")[0] != 0:
                 raise vm.fail(f"no {AUTH_DEVICE} after enrolling")
             if device["group"] != GROUP or device["arch"] != ARCH:

@@ -298,6 +298,24 @@ def test_status_reports(fleet):
     assert dev["status"] == status and dev["last_seen"] is not None
 
 
+def test_status_reports_what_runs(fleet):
+    client, admin, _, _ = fleet
+    d = Device(client)
+    d.enroll(join_token(client, admin))
+    h = d.login()
+    netd = {"name": "aember-netd", "type": "process", "state": "running"}
+    status = {"containers": [], "services": [netd]}
+    r = client.post("/api/v1/device/status", json=status, headers=h)
+    assert r.status_code == 200
+    dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
+    assert dev["status"] == status
+    for bad in ([{**netd, "type": "x"}], [{"name": "a"}], [netd] * 257, "x"):
+        r = client.post("/api/v1/device/status", json={"services": bad}, headers=h)
+        assert r.status_code == 422
+    dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
+    assert dev["status"] == status  # the last good one stays
+
+
 def test_admin_needs_the_admin_token(fleet):
     client, _, _, _ = fleet
     for method, path in (

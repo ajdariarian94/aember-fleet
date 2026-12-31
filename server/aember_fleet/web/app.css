@@ -54,3 +54,6 @@ td { border-bottom: 1px solid var(--line); padding: 0.45rem 0.5rem; vertical-ali
 #message { padding: 0.6rem 0.9rem; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
 #message.error { border-color: var(--bad); color: var(--bad); }
 #who { display: flex; align-items: center; gap: 0.4rem; color: var(--dim); font-size: 0.9rem; }
+.details > td { background: var(--bg); padding: 0.4rem 1rem 0.9rem; }
+.details .hint { margin: 0.5rem 0 0; }
+#add-user { margin-top: 0.8rem; }

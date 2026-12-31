@@ -42,6 +42,11 @@ customer's server (compose + Caddy, `new-customer.sh`); tests:
 - Device API paths and JSON: `app.py` and aember-auth's `fleet-client`
   and the agent's `clients.cpp`. The agent sends `?arch=<aember target>`
   with `desired`; aember-auth only knows the CPU.
+- The status report (`POST /api/v1/device/status`): `containers` (what the
+  fleet assigned and how it went), `system`, and `services` (everything that
+  runs, from PID 1's `/host-logs/aember-status.json`: name, type `process` or
+  `container`, state; absent from agents up to v0.1.1). The web page joins
+  `services` and `containers` by name.
 - aember-containerd's control socket (aember `services/containerd/
   include/.../control.h`).
 - aember-updated's control socket (aember `services/updated/include/.../

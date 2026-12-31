@@ -59,13 +59,74 @@ function ago(seconds) {
 }
 
 function running(status) {
-  const items = (status && Array.isArray(status.containers)) ? status.containers : [];
+  const items = (status && Array.isArray(status.containers)) ? [...status.containers] : [];
   if (status && status.system && status.system.version) {
     items.push({ name: "system", version: status.system.version, state: status.system.state });
   }
   return items.map((c) => `${c.name} ${c.version ?? "?"}${c.state ? ` (${c.state})` : ""}`)
     .join(", ") || "—";
 }
+
+// Everything on a device, one line each: what PID 1 reports (services),
+// joined with what the fleet did (containers: version, result, error).
+function inventory(status) {
+  const fleet = new Map(((status && status.containers) || []).map((c) => [c.name, c]));
+  const items = ((status && status.services) || []).map((s) => {
+    const f = fleet.get(s.name);
+    fleet.delete(s.name);
+    return { name: s.name, type: s.type, state: s.state, fleet: f };
+  });
+  // Assigned, but not running there (e.g. not on this device).
+  for (const f of fleet.values()) items.push({ name: f.name, type: "container", state: "", fleet: f });
+  return items;
+}
+
+function versionText(item) {
+  if (item.type === "process") return "part of the system";
+  return (item.fleet && item.fleet.version) || (item.state ? "from the image" : "—");
+}
+
+function stateBadge(state) {
+  if (!state) return el("span", "not reported", "badge warn");
+  const s = state.toLowerCase();
+  const cls = s === "running" ? "good" : (s === "failed" || s === "crashed" ? "bad" : "warn");
+  return el("span", s, `badge ${cls}`);
+}
+
+function detailsRow(d) {
+  const tr = el("tr", null, "details");
+  const td = el("td");
+  td.colSpan = 8;
+  tr.append(td);
+  const items = inventory(d.status);
+  if (!d.status || !d.status.services) {
+    td.append(el("p", d.status
+      ? "This device's fleet agent is too old to report its services."
+      : "Nothing reported yet: a device reports once it is claimed.", "hint"));
+    if (!items.length) return tr;
+  }
+  const table = el("table");
+  const head = el("tr");
+  for (const h of ["Name", "Type", "State", "Version", "Last update"]) head.append(el("th", h));
+  const thead = el("thead");
+  thead.append(head);
+  const body = el("tbody");
+  for (const item of items) {
+    const row = el("tr");
+    const state = el("td");
+    state.append(stateBadge(item.state));
+    const f = item.fleet;
+    row.append(el("td", item.name), el("td", item.type === "process" ? "service" : "container"),
+      state, el("td", versionText(item)),
+      el("td", f ? [f.state, f.error].filter(Boolean).join(": ") : "—"));
+    body.append(row);
+  }
+  table.append(thead, body);
+  td.append(table);
+  return tr;
+}
+
+const opened = new Set();  // device ids whose details are open (kept on refresh)
 
 function renderDevices(devices) {
   const body = $("devices");
@@ -83,7 +144,18 @@ function renderDevices(devices) {
     tr.append(el("td", running(d.status)));
     const wanted = Object.entries(d.desired || {}).map(([c, v]) => `${c} ${v}`).join(", ");
     tr.append(el("td", wanted || "—"));
+    const more = el("td");
+    const b = el("button", opened.has(d.id) ? "Hide" : "Details", "link");
+    b.type = "button";
+    b.setAttribute("aria-expanded", String(opened.has(d.id)));
+    b.addEventListener("click", () => {
+      if (!opened.delete(d.id)) opened.add(d.id);
+      renderDevices(devices);
+    });
+    more.append(b);
+    tr.append(more);
     body.append(tr);
+    if (opened.has(d.id)) body.append(detailsRow(d));
   }
   $("no-devices").hidden = devices.length > 0;
 }

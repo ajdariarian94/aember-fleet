@@ -1,6 +1,6 @@
 // The files the agent reads on the device: containers.json (the board's,
-// for the image paths) and its own state.json, which a power cut can leave
-// broken. Then one round with nothing assigned.
+// for the image paths), PID 1's status and its own state.json, which a
+// power cut can leave broken. Then one round with nothing assigned.
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -59,11 +59,13 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data,
   }();
   FuzzedDataProvider fdp{data, size};
   std::ofstream{dir / "containers.json"} << fdp.ConsumeRandomLengthString();
+  std::ofstream{dir / "status.json"} << fdp.ConsumeRandomLengthString();
   std::ofstream{dir / "state.json"} << fdp.ConsumeRemainingBytesAsString();
   AgentConfig config;
   config.arch = "x64-poky-linux";
   config.containers_json = (dir / "containers.json").string();
   config.host_root = dir.string();
+  config.status_file = (dir / "status.json").string();
   config.state_file = (dir / "state.json").string();
   NoFleet fleet;
   NoControl control;

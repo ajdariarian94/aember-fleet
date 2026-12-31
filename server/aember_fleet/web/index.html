@@ -58,7 +58,7 @@
           <button id="refresh">Refresh</button>
         </div>
         <table>
-          <thead><tr><th>Name</th><th>State</th><th>Group</th><th>Arch</th><th>Last seen</th><th>Running</th><th>Wanted</th></tr></thead>
+          <thead><tr><th>Name</th><th>State</th><th>Group</th><th>Arch</th><th>Last seen</th><th>Fleet versions</th><th>Wanted</th><th></th></tr></thead>
           <tbody id="devices"></tbody>
         </table>
         <p id="no-devices" class="hint" hidden>No devices yet: flash one with this server in its auth.json and switch it on.</p>
@@ -86,7 +86,7 @@
           <thead><tr><th>Name</th><th>Role</th><th></th></tr></thead>
           <tbody id="users"></tbody>
         </table>
-        <form id="add-user" class="row" style="margin-top:0.8rem">
+        <form id="add-user" class="row">
           <label>Name <input name="name" pattern="[a-z0-9][a-z0-9._\-]{0,31}" placeholder="anna" autocomplete="off" required></label>
           <label>Role <select name="role"><option value="viewer">viewer</option><option value="admin">admin</option></select></label>
           <label>First password <input name="password" type="password" minlength="8" autocomplete="new-password" required></label>

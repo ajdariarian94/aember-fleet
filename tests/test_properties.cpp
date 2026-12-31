@@ -228,5 +228,82 @@ int main() {
     }
     if (check::failures() != failures) std::cerr << "agent log:\n" << log.str();
   });
+  // The same for a container the device didn't have (FleetAdd.cfg): after a
+  // round that ran to the end it is the assigned version, or, if that one
+  // is marked failed, a good one that was there before, or gone without a
+  // trace. Never a crashing one, and never one that containerd doesn't list.
+  ForAll("adding a container under stops and power losses", 300, [](Gen& g) {
+    World w{false};
+    std::map<std::string, std::string> data;  // version -> image
+    std::vector<std::string> versions;
+    for (int i = 2; i < 2 + g.Int(1, 4); ++i) {
+      const auto v = std::to_string(i);
+      versions.push_back(v);
+      data[v] = (g.Chance(0.35) ? "crash v" : "v") + v + " image";
+    }
+    const auto good = [&](const std::string& path) {
+      std::error_code ec;
+      return fs::exists(path, ec) && !Read(path).starts_with("crash");
+    };
+    std::set<std::string> failed_before;
+    std::string assigned;
+    std::stringstream log;  // printed when the case fails
+    const int failures = check::failures();
+    for (int step = 0; step < 8; ++step) {
+      if (assigned.empty() || g.Chance(0.5)) {
+        assigned = g.Pick(versions);
+        w.Assign(assigned, data[assigned]);
+      }
+      const int mode = g.Int(0, 3);  // 0, 1: to the end; 2: stop; 3: cut
+      int cut_at = mode == 3 ? g.Int(1, 6) : -1;
+      w.control.on_call = [&](std::string_view) {
+        if (cut_at > 0 && --cut_at == 0) throw PowerLoss{};
+      };
+      bool cut = false;
+      auto* const cerr = std::cerr.rdbuf(log.rdbuf());  // the agent's log
+      try {
+        Updater u{w.config, w.fleet, w.control, mode == 2 ? Stopping : NoSleep};
+        u.RunOnce();
+      } catch (const PowerLoss&) { cut = true; }
+      std::cerr.rdbuf(cerr);
+      w.control.on_call = nullptr;
+      if (cut) {  // the device boots again: containerd installs what waits
+                  // in its inbox, then starts the container
+        const auto waiting = w.inbox + "/echo.aember";
+        if (fs::exists(waiting) && fs::exists(w.image)) {
+          std::ignore = w.control.Install("echo");
+        } else if (fs::exists(waiting)) {  // installed, but not listed
+          fs::create_directories(w.control.lib + "/echo");
+          fs::rename(waiting, w.image);
+        }
+        w.control.state.clear();
+        if (w.control.Added().contains("echo"))
+          std::ignore = w.control.Start("echo");
+        w.control.calls.clear();
+      }
+      if (w.control.Added().contains("echo")) CHECK(fs::exists(w.image));
+      if (mode > 1 || cut || w.fleet.reports.empty()) continue;
+
+      const auto echo = w.Echo();
+      std::set<std::string> failed;
+      if (echo.contains("failed_versions"))
+        for (const auto& f : echo["failed_versions"]) failed.insert(f);
+      CHECK(std::ranges::includes(failed, failed_before));
+      failed_before = failed;
+      if (w.control.Added().empty()) {
+        CHECK(!fs::exists(w.image) && !fs::exists(w.prev));
+        CHECK(failed.contains(assigned));
+        CHECK_EQ(echo["version"].get<std::string>(), std::string{});
+        continue;
+      }
+      CHECK(good(w.image));
+      CHECK_EQ(w.control.state["echo"], std::string{"running"});
+      if (!failed.contains(assigned)) {
+        CHECK_EQ(Read(w.image), data[assigned]);
+        CHECK_EQ(echo["version"].get<std::string>(), assigned);
+      }
+    }
+    if (check::failures() != failures) std::cerr << "agent log:\n" << log.str();
+  });
   return Failures();
 }

@@ -20,14 +20,15 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS
     Versions,      \* every version that may be assigned
     Good,          \* the versions that stay up (the others crash)
-    Initial,       \* the image the device shipped with (good)
+    Initial,       \* the image the device shipped with (good), or None: a
+                   \* container added to the running device
     MaxLosses,     \* power losses / agent stops in all
     MaxChanges,    \* assignment changes in all
     MaxInterrupts, \* interrupted updates before a version counts as failed
     Fixed
 
 None == "none"
-ASSUME Good \subseteq Versions /\ Initial \in Good
+ASSUME Good \subseteq Versions /\ Initial \in Good \cup {None}
 ASSUME MaxLosses \in Nat /\ MaxChanges \in Nat /\ MaxInterrupts \in Nat \ {0}
 ASSUME Fixed \in BOOLEAN
 
@@ -35,13 +36,14 @@ VARIABLES
     image, prev, new,          \* the files on disk (a version or None)
     savedVersion, savedFailed, \* the state file
     savedPending, savedInterrupts,
+    savedAdding,               \* the pending one wasn't there before
     version, failed,           \* the agent's memory of them
     pc, want,                  \* where the agent is, what it installs
     assigned,                  \* what the server assigns now
     losses, changes
 
 vars == <<image, prev, new, savedVersion, savedFailed, savedPending,
-          savedInterrupts, version, failed, pc, want, assigned, losses,
+          savedInterrupts, savedAdding, version, failed, pc, want, assigned, losses,
           changes>>
 
 File == Versions \cup {None}
@@ -54,6 +56,7 @@ TypeOK ==
     /\ savedFailed \subseteq Versions /\ failed \subseteq Versions
     /\ savedPending \in File
     /\ savedInterrupts \in [Versions -> 0..MaxInterrupts]
+    /\ savedAdding \in BOOLEAN
     /\ pc \in PCs /\ want \in File
     /\ assigned \in Versions
 
@@ -61,13 +64,14 @@ Init ==
     /\ image = Initial /\ prev = None /\ new = None
     /\ savedVersion = None /\ savedFailed = {}
     /\ savedPending = None /\ savedInterrupts = [v \in Versions |-> 0]
+    /\ savedAdding = FALSE
     /\ version = None /\ failed = {}
     /\ pc = "recover" /\ want = None
-    /\ assigned = Initial
+    /\ assigned \in IF Initial = None THEN Versions ELSE {Initial}
     /\ losses = 0 /\ changes = 0
 
 Disk == <<image, prev, new>>
-Saved == <<savedVersion, savedFailed, savedPending, savedInterrupts>>
+Saved == <<savedVersion, savedFailed, savedPending, savedInterrupts, savedAdding>>
 Env == <<assigned, losses, changes>>
 
 (* The agent starts: LoadState. Fixed: an unfinished update is rolled back *)
@@ -90,15 +94,19 @@ Recover ==
                                  ELSE savedFailed
        ELSE /\ pc' = "idle" /\ want' = None
             /\ UNCHANGED <<savedInterrupts, savedFailed>>
-    /\ UNCHANGED <<image, prev, new, savedVersion, savedPending, Env>>
+    /\ UNCHANGED <<image, prev, new, savedVersion, savedPending, savedAdding,
+                   Env>>
 
-(* Stop, rename .prev back (atomic), start; then forget the update. *)
+(* Stop, rename .prev back (atomic), start; then forget the update. One    *)
+(* that was being added is removed (containerd's "remove").                *)
 Restore ==
     /\ pc = "restore"
-    /\ IF prev # None
+    /\ IF savedAdding
+       THEN image' = None /\ prev' = None
+       ELSE IF prev # None
        THEN /\ image' = prev /\ prev' = None
        ELSE UNCHANGED <<image, prev>>  \* done before the last power loss
-    /\ savedPending' = None
+    /\ savedPending' = None /\ savedAdding' = FALSE
     /\ failed' = savedFailed
     /\ pc' = "idle" /\ want' = None
     /\ UNCHANGED <<new, savedVersion, savedFailed, savedInterrupts, version,
@@ -129,7 +137,7 @@ LinkPrev ==
 (* Fixed: the update in progress is saved before anything is stopped. *)
 SavePending ==
     /\ pc = "pending"
-    /\ savedPending' = want
+    /\ savedPending' = want /\ savedAdding' = (image = None)
     /\ pc' = "stop"
     /\ UNCHANGED <<Disk, savedVersion, savedFailed, savedInterrupts,
                    version, failed, want, Env>>
@@ -168,7 +176,8 @@ Health ==
             /\ UNCHANGED <<version, failed>>
     /\ UNCHANGED <<Disk, Saved, want, Env>>
 
-(* Stop, rename(.prev, image), start; the version is marked failed. *)
+(* Stop, rename(.prev, image), start; the version is marked failed. An     *)
+(* added one has no .prev: it is removed (image = None again).             *)
 Rollback ==
     /\ pc = "rollback"
     /\ image' = prev /\ prev' = None
@@ -180,7 +189,7 @@ Rollback ==
 Save ==
     /\ pc = "save"
     /\ savedVersion' = version /\ savedFailed' = failed
-    /\ savedPending' = None
+    /\ savedPending' = None /\ savedAdding' = FALSE
     /\ pc' = "idle" /\ want' = None
     /\ UNCHANGED <<Disk, savedInterrupts, version, failed, Env>>
 
@@ -209,10 +218,11 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Agent)
 (* Safety *)
 
 (* containerd always has an image to start. *)
-ImageAlwaysThere == image # None
+ImageAlwaysThere == Initial # None => image # None
 
 (* A version that stayed up is always on disk (image or .prev). *)
-GoodKept == image \in Good \/ prev \in Good
+GoodKept == (Initial # None \/ savedVersion # None)
+                => (image \in Good \/ prev \in Good)
 
 (* A version recorded as installed is the image (when the agent is idle). *)
 RecordedIsImage ==
@@ -223,11 +233,13 @@ RecordedIsImage ==
 (* Liveness *)
 
 (* Once the assignment and the power stay put, the device ends up at the  *)
-(* assigned version, or (bad or failed) on a good one that it keeps.       *)
+(* assigned version, or (bad or failed) on a good one that it keeps; one   *)
+(* that was to be added may be gone again.                                 *)
+Fine == Good \cup (IF Initial = None THEN {None} ELSE {})
 Settles ==
-    <>[](image = assigned \/ (assigned \in savedFailed /\ image \in Good))
+    <>[](image = assigned \/ (assigned \in savedFailed /\ image \in Fine))
 
 (* A crashing version never stays. *)
-BadNeverStays == <>[](image \in Good)
+BadNeverStays == <>[](image \in Fine)
 
 =============================================================================

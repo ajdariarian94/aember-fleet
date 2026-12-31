@@ -85,6 +85,23 @@ aember-auth's `auth.json` and `ca.pem`, and `etc/aember/fleet/fleet.json`:
 {"release_public_key": "<data/release.pub>", "arch": "x64-poky-linux", "health_seconds": 20}
 ```
 
+**Containers the image doesn't have** can be installed on a claimed device:
+under Details on the page (Install container, Remove), or with `assign` and
+`aember-fleet remove aember-stats --device <id>`. The device checks both
+signatures, watches the new container for `health_seconds` and removes it
+again if it doesn't stay up. So an image with only aember-auth and the agent
+is enough to start with. Good to know:
+
+- A group's assignment installs the container on every device in the group.
+- Only added containers can be removed, not the image's own. Data the app
+  saved in its own folders on the device stays.
+- `"allowed_containers": ["aember-stats"]` in fleet.json limits what can be
+  added to a device (default: anything signed with the release key).
+- It needs an aember with containerd's `add` (after v0.15.0); an older one
+  reports an error and changes nothing.
+- An added container doesn't wait for services (containers.json `services`):
+  after a reboot it may start before the network is up.
+
 ## Build and test
 
 ```bash

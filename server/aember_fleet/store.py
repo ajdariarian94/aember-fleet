@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     UNIQUE (container, version, arch)
 );
 -- What should run: per group, and per device (a device entry wins).
+-- Version '': it must not be there (REMOVED).
 CREATE TABLE IF NOT EXISTS assignments (
     target_kind TEXT NOT NULL CHECK (target_kind IN ('group', 'device')),
     target TEXT NOT NULL,
@@ -62,6 +63,10 @@ CREATE TABLE IF NOT EXISTS assignments (
     PRIMARY KEY (target_kind, target, container)
 );
 """
+
+
+# An assignment's version for "remove it from the device".
+REMOVED = ""
 
 
 class Store:
@@ -338,7 +343,8 @@ class Store:
             return n > 0
 
     def desired(self, device: sqlite3.Row) -> dict[str, str]:
-        """container -> version for @p device: its group's, then its own."""
+        """container -> version (or REMOVED) for @p device: its group's, then
+        its own."""
         want: dict[str, str] = {}
         for kind, target in (("group", device["grp"]), ("device", device["id"])):
             for row in self._q(

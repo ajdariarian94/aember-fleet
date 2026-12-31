@@ -24,7 +24,7 @@ fi
 # Which module a model checks: MC<spec>.tla next to it.
 module_for() {
   case "$1" in
-    Fleet|FleetBefore) echo MCFleetUpdate ;;
+    Fleet|FleetAdd|FleetBefore) echo MCFleetUpdate ;;
     *) echo "unknown model $1" >&2; exit 2 ;;
   esac
 }

@@ -308,12 +308,61 @@ def test_status_reports_what_runs(fleet):
     r = client.post("/api/v1/device/status", json=status, headers=h)
     assert r.status_code == 200
     dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
+    # "added": from the agent for a container that can be removed.
+    netd["added"] = False
     assert dev["status"] == status
     for bad in ([{**netd, "type": "x"}], [{"name": "a"}], [netd] * 257, "x"):
         r = client.post("/api/v1/device/status", json={"services": bad}, headers=h)
         assert r.status_code == 422
     dev = client.get("/api/v1/admin/devices", headers=admin).json()["devices"][0]
     assert dev["status"] == status  # the last good one stays
+
+
+def test_a_container_is_removed_from_a_device(fleet, tmp_path):
+    client, admin, key, _ = fleet
+    a, b = Device(client), Device(client)
+    a.enroll(join_token(client, admin, group="lab"), name="a")
+    b.enroll(join_token(client, admin, group="lab"), name="b")
+    ha, hb = a.login(), b.login()
+    upload(client, admin, key, tmp_path, "echo", "1")
+
+    def post(op, **body):
+        return client.post(
+            f"/api/v1/admin/{op}", json={"container": "echo", **body}, headers=admin
+        ).status_code
+
+    def desired(h):
+        d = client.get("/api/v1/device/desired", headers=h).json()
+        return [c["name"] for c in d["containers"]], d["remove"]
+
+    assert post("assign", version="1", group="lab") == 200
+    assert desired(ha) == desired(hb) == (["echo"], [])
+    # Off one device, although its group has it.
+    assert post("remove", device=a.id) == 200
+    assert desired(ha) == ([], ["echo"])
+    assert desired(hb) == (["echo"], [])
+    view = client.get("/api/v1/admin/devices", headers=admin).json()["devices"]
+    assert [(d["desired"], d["remove"]) for d in view] == [
+        ({}, ["echo"]),
+        ({"echo": "1"}, []),
+    ]
+    # Installed again, and forgotten: the group's counts.
+    assert post("assign", version="1", device=a.id) == 200
+    assert desired(ha) == (["echo"], [])
+    assert post("remove", device=a.id) == post("unassign", device=a.id) == 200
+    assert desired(ha) == (["echo"], [])
+    # Off a whole group.
+    assert post("remove", group="lab") == 200
+    assert desired(hb) == ([], ["echo"])
+
+    assert post("remove") == 422
+    assert post("remove", device="nope") == 404
+    for name in ("aember-auth", "aember-fleet-agent", "aember-os"):
+        assert post("remove", container=name, device=a.id) == 422
+    r = client.post(
+        "/api/v1/admin/remove", json={"container": "echo", "device": a.id}, headers=ha
+    )
+    assert r.status_code in (401, 403)
 
 
 def test_admin_needs_the_admin_token(fleet):

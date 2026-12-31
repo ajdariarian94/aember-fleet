@@ -70,16 +70,27 @@ function running(status) {
 
 // Everything on a device, one line each: what PID 1 reports (services),
 // joined with what the fleet did (containers: version, result, error).
-function inventory(status) {
+function inventory(status, desired) {
   const fleet = new Map(((status && status.containers) || []).map((c) => [c.name, c]));
   const items = ((status && status.services) || []).map((s) => {
     const f = fleet.get(s.name);
     fleet.delete(s.name);
-    return { name: s.name, type: s.type, state: s.state, fleet: f };
+    return { name: s.name, type: s.type, state: s.state, added: s.added, fleet: f };
   });
-  // Assigned, but not running there (e.g. not on this device).
+  // On its way there: assigned, the device hasn't reported on it yet.
+  for (const name of Object.keys(desired || {})) {
+    if (name !== "aember-os" && !fleet.has(name) && !items.some((i) => i.name === name)) {
+      items.push({ name, type: "container", state: "" });
+    }
+  }
+  // Assigned, but not running there (e.g. it failed and is gone again).
   for (const f of fleet.values()) items.push({ name: f.name, type: "container", state: "", fleet: f });
   return items;
+}
+
+function kind(item) {
+  if (item.type === "process") return "service";
+  return CONNECTION.has(item.name) ? "fleet connection" : "container";
 }
 
 function versionText(item) {
@@ -99,10 +110,15 @@ const chosen = new Map();  // "device container" -> version picked, not sent yet
 
 // The agent can't replace itself (stopping it would cut the update off).
 const FIXED = new Set(["aember-fleet-agent"]);
+// Claiming and updates go through these two: not apps, never removed.
+const CONNECTION = new Set(["aember-auth", "aember-fleet-agent"]);
 
 // The result of the last update, or that one is on its way.
 function updateText(d, item) {
   const f = item.fleet;
+  if ((d.remove || []).includes(item.name)) {
+    return f && f.state === "error" ? `not removed: ${f.error}` : "waiting for the device: remove";
+  }
   const wanted = (d.desired || {})[item.name];
   const last = f ? [f.state, f.error].filter(Boolean).join(": ") : "";
   const settled = f && (f.version === wanted || f.state === "error"
@@ -115,6 +131,9 @@ function updateControl(d, item) {
   const td = el("td");
   if (!isAdmin() || !d.claimed || item.type !== "container" || !item.state
     || FIXED.has(item.name)) return td;
+  const row = el("div", null, "update");
+  td.append(row);
+  if (item.added && !CONNECTION.has(item.name)) row.append(removeButton(d, item));
   const now = item.fleet && item.fleet.version;
   const failed = (item.fleet && item.fleet.failed_versions) || [];
   const versions = releases
@@ -145,10 +164,62 @@ function updateControl(d, item) {
     act(() => api("POST", "/api/v1/admin/assign", { container: item.name, version, device: d.id }),
       `${item.name} ${version} is on its way to ${d.name}`);
   });
-  const row = el("div", null, "update");
-  row.append(select, b);
-  td.append(row);
+  row.prepend(select, b);
   return td;
+}
+
+function removeButton(d, item) {
+  const b = el("button", "Remove", "link");
+  b.type = "button";
+  b.disabled = (d.remove || []).includes(item.name);
+  b.addEventListener("click", () => {
+    if (!window.confirm(`Remove ${item.name} from ${d.name}?\n\n`
+      + "It stops and is deleted from the device. Data it saved in its own folders stays there. "
+      + "It also stays off this device if its group has it, until you install it here again.")) return;
+    act(() => api("POST", "/api/v1/admin/remove", { container: item.name, device: d.id }),
+      `${item.name} will be removed from ${d.name}`);
+  });
+  return b;
+}
+
+// Uploaded containers this device doesn't have, newest version of each first.
+function installRow(d, items) {
+  if (!isAdmin() || !d.claimed || !d.status || !d.status.services) return null;
+  const here = new Set(items.filter((i) => i.state).map((i) => i.name));
+  const failed = new Map(items.map((i) => [i.name, (i.fleet && i.fleet.failed_versions) || []]));
+  const fit = releases.filter((a) => a.arch === d.arch && !here.has(a.container)
+    && a.container !== "aember-os" && !CONNECTION.has(a.container)).reverse();
+  const row = el("div", null, "install");
+  if (!fit.length) {
+    row.append(el("p", "To install another container, upload its signed release below.", "hint"));
+    return row;
+  }
+  const key = `${d.id} +install`;
+  const select = el("select");
+  select.setAttribute("aria-label", "Container to install");
+  for (const a of fit) {
+    const bad = (failed.get(a.container) || []).includes(a.version);
+    const o = el("option", `${a.container} ${a.version}${bad ? " (failed here)" : ""}`);
+    o.value = `${a.container}\u0000${a.version}`;
+    o.disabled = bad;
+    select.append(o);
+  }
+  const usable = [...select.options].filter((o) => !o.disabled).map((o) => o.value);
+  if (usable.length) select.value = usable.includes(chosen.get(key)) ? chosen.get(key) : usable[0];
+  select.addEventListener("change", () => chosen.set(key, select.value));
+  const b = el("button", "Install container", "primary small");
+  b.type = "button";
+  b.disabled = !usable.length;
+  b.addEventListener("click", () => {
+    const [container, version] = select.value.split("\u0000");
+    if (!window.confirm(`Install ${container} ${version} on ${d.name}?\n\n`
+      + "The device removes it again by itself if it doesn't stay up.")) return;
+    chosen.delete(key);
+    act(() => api("POST", "/api/v1/admin/assign", { container, version, device: d.id }),
+      `${container} ${version} is on its way to ${d.name}`);
+  });
+  row.append(select, b);
+  return row;
 }
 
 // A release file (aember-build-helper's `aember sign`): one line of JSON with
@@ -172,7 +243,7 @@ function detailsRow(d) {
   const td = el("td");
   td.colSpan = 8;
   tr.append(td);
-  const items = inventory(d.status);
+  const items = inventory(d.status, d.desired);
   if (!d.status || !d.status.services) {
     td.append(el("p", d.status
       ? "This device's fleet agent is too old to report its services."
@@ -189,13 +260,15 @@ function detailsRow(d) {
     const row = el("tr");
     const state = el("td");
     state.append(stateBadge(item.state));
-    row.append(el("td", item.name), el("td", item.type === "process" ? "service" : "container"),
+    row.append(el("td", item.name), el("td", kind(item)),
       state, el("td", versionText(item)),
       el("td", updateText(d, item)), updateControl(d, item));
     body.append(row);
   }
   table.append(thead, body);
   td.append(table);
+  const install = installRow(d, items);
+  if (install) td.append(install);
   return tr;
 }
 
@@ -271,12 +344,13 @@ function renderAssignments(assignments) {
   body.replaceChildren();
   for (const a of assignments) {
     const tr = el("tr");
-    tr.append(el("td", `${a.kind} ${a.target}`), el("td", a.container), el("td", a.version));
+    tr.append(el("td", `${a.kind} ${a.target}`), el("td", a.container),
+      el("td", a.version || "removed"));
     const td = el("td");
     tr.append(td);
     body.append(tr);
     if (!isAdmin()) continue;
-    const b = el("button", "Remove", "link");
+    const b = el("button", "Unassign", "link");
     b.type = "button";
     b.addEventListener("click", () => act(
       () => api("POST", "/api/v1/admin/unassign",
@@ -431,6 +505,9 @@ $("assign").addEventListener("submit", (ev) => {
   const f = ev.target;
   const [container, version] = f.release.value.split("\u0000");
   if (!version) { show("Upload a release first", true); return; }
+  if (f.kind.value === "group" && !window.confirm(
+    `Assign ${container} ${version} to every device in ${f.target.value}?\n\n`
+    + `Devices in it that don't have ${container} yet will install it.`)) return;
   act(() => api("POST", "/api/v1/admin/assign",
     { container, version, [f.kind.value]: f.target.value }),
   `${container} ${version} assigned to ${f.kind.value} ${f.target.value}`);

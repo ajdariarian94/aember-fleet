@@ -200,6 +200,21 @@ std::expected<void, std::string> ControlSocket::Rollback(
   return Do("rollback", name);
 }
 
+std::expected<void, std::string> ControlSocket::Add(const std::string& name) {
+  auto r = Do("add", name);
+  if (!r && r.error().contains("unknown op")) {
+    return std::unexpected(
+        "this device's aember is too old to add containers: it needs a new "
+        "image");
+  }
+  return r;
+}
+
+std::expected<void, std::string> ControlSocket::Remove(
+    const std::string& name) {
+  return Do("remove", name);
+}
+
 std::expected<nlohmann::json, std::string> UpdatedSocket::Status() {
   auto j = AskControl(socket_, {{"op", "status"}}, "aember-updated");
   if (!j) return std::unexpected(j.error());
